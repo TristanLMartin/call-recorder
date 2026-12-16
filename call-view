@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""call-view: show a call transcript as a chat. Them on the left, me on the right.
+
+  call-view                         latest recording
+  call-view acme                    latest call labeled "acme"
+  call-view acme/2000-01-01_1200    one specific call
+  call-view acme --with "Alex Example"   name the other person (saved for next time)
+  call-view --list                  all recordings
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+# Only absolute PATH entries, so ffprobe/less are never run from the current folder.
+os.environ["PATH"] = os.pathsep.join(p for p in os.environ.get("PATH", "").split(os.pathsep) if p.startswith("/"))
+sys.path.insert(0, str(Path(os.path.realpath(__file__)).parent))
+import callstore as cs  # noqa: E402
+
+RESET, BOLD, DIM = "\033[0m", "\033[1m", "\033[2m"
+COLORS = {"Them": "\033[36m", "Me": "\033[32m"}  # cyan / green
+
+
+def bubble(turn: dict, width: int, color: bool) -> list[str]:
+    """A rounded box: header line with name + time, wrapped text inside."""
+    c = COLORS[turn["speaker"]] if color else ""
+    b, r = (BOLD, RESET) if color else ("", "")
+    inner = width - 4
+    lines = textwrap.wrap(turn["text"][:20_000], inner) or [""]  # a sane limit per turn
+    head = f" {turn['name']} · {cs.hms(turn['start'])} "
+    inner = max(min(inner, max(len(l) for l in lines)), len(head))
+    top = f"{c}╭─{r}{c}{b}{head}{r}{c}{'─' * max(0, inner - len(head) + 1)}╮{r}"
+    body = [f"{c}│{r} {l.ljust(inner)} {c}│{r}" for l in lines]
+    bottom = f"{c}╰{'─' * (inner + 2)}╯{r}"
+    return [top, *body, bottom]
+
+
+def visible_len(s: str) -> int:
+    return len(re.sub(r"\033\[[0-9;]*m", "", s))
+
+
+def when_of(folder: Path) -> str:
+    """'2000-01-01_1200' -> '2000-01-01 12:00' (seconds and counters, if any, are kept)."""
+    m = re.fullmatch(r"(\d{4}-\d{2}-\d{2})_(\d{2})(\d{2})(.*)", folder.name)
+    return f"{m[1]} {m[2]}:{m[3]}{(':' + m[4]) if m and m[4] else ''}" if m else cs.clean_text(folder.name)
+
+
+def render(folder: Path, cols: int, color: bool) -> list[str]:
+    meta = cs.load_meta(folder)
+    nm = cs.names(folder)
+    dur = cs.duration(folder)
+    turns = cs.turns(folder)
+    b, r, d = (BOLD, RESET, DIM) if color else ("", "", "")
+    label = cs.display_label(folder)
+    title = f"{nm['Them']}" + (f" ({label})" if label and label != nm["Them"] else "")
+    info = when_of(folder) + (f" · {int(dur // 60)}m{int(dur % 60):02d}s" if dur else "") + f" · {len(turns)} turns"
+    out = [f"{b}{title}  ↔  {nm['Me']}{r}", f"{d}{info} · {cs.clean_text(folder)}{r}", ""]
+    if not meta.get("with") and label:
+        out.insert(2, f"{d}(add the other person's name: call view {cs.ref_of(folder)} --with \"Name\"){r}")
+    width = max(30, min(72, int(cols * 0.62)))
+    for t in turns:
+        box = bubble(t, width, color)
+        if t["speaker"] == "Me":
+            pad = max(0, cols - max(visible_len(l) for l in box))
+            box = [" " * pad + l for l in box]
+        out += box
+    if not turns:
+        out.append("(the transcript is empty)")
+    return out
+
+
+def list_all(color: bool) -> None:
+    rows = cs.recordings()
+    if not rows:
+        print(f"No recordings in {cs.calls_dir()}")
+        return
+    active = cs.active_recording()
+    busy = cs.transcribing()
+    for f in rows:
+        nm = cs.names(f)
+        dur = cs.duration(f)
+        state = ("● recording" if active == f else "transcribing…" if f in busy
+                 else "transcript" if (f / "transcript.json").exists() else "no transcript")
+        length = "" if not dur else "<1m" if dur < 60 else f"{int(dur // 60)}m"
+        print(f"{cs.clean_text(cs.ref_of(f)):32} {nm['Them'][:24]:24} {length:>5}  {state}")
+
+
+def main() -> None:
+    p = argparse.ArgumentParser(prog="call-view", description=__doc__.splitlines()[0])
+    p.add_argument("recording", nargs="?", help="label (latest call), label/date_time, or folder; default: latest")
+    p.add_argument("--with", dest="with_", metavar="NAME", help="the other person's name (saved to meta.json)")
+    p.add_argument("--me", metavar="NAME", help="your name for this call (saved); set a default with "
+                   "CALL_RECORDER_ME_NAME (see README.md)")
+    p.add_argument("--list", action="store_true", help="list recordings")
+    p.add_argument("--plain", action="store_true", help="no colors, no pager")
+    args = p.parse_args()
+
+    tty = sys.stdout.isatty()
+    color = tty and not args.plain and not os.environ.get("NO_COLOR")  # any non-empty value
+    if args.list:
+        try:
+            list_all(color)
+        except cs.SettingError as e:
+            sys.exit(f"call-view: {e}")
+        return
+    try:
+        folder = cs.resolve(args.recording)
+    except (LookupError, cs.SettingError) as e:
+        sys.exit(f"call-view: {e}")
+    if args.with_ or args.me:
+        changes = {}
+        if args.with_:
+            changes["with"] = cs.clean_text(args.with_, 200)
+        if args.me:
+            changes["me"] = cs.clean_text(args.me, 200)
+        cs.save_meta(folder, **changes)
+    if not (folder / "transcript.json").exists():
+        msg = "it is being transcribed now" if folder in cs.transcribing() else f"run: call transcribe {cs.ref_of(folder)}"
+        sys.exit(f"call-view: {cs.ref_of(folder)} has no transcript yet ({msg})")
+
+    cols = shutil.get_terminal_size((100, 40)).columns
+    try:
+        lines = render(folder, cols, color)
+    except (OSError, ValueError) as e:
+        sys.exit(f"call-view: cannot read the transcript of {cs.ref_of(folder)}: {e}")
+    text = "\n".join(lines) + "\n"
+    rows = shutil.get_terminal_size((100, 40)).lines
+    if tty and not args.plain and len(lines) > rows - 1 and shutil.which("less"):
+        # --mouse: scroll with the wheel. Without it, some terminals only turn the wheel into
+        # arrow keys on the alternate screen, which -X keeps less off.
+        subprocess.run(["less", "-RFX", "--mouse", "--wheel-lines=3"], input=text, text=True,
+                       env={**os.environ, "LESSHISTFILE": "-"})  # keep no pager history
+    else:
+        sys.stdout.write(text)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (BrokenPipeError, KeyboardInterrupt):
+        pass

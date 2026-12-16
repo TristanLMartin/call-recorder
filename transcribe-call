@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# transcribe-call [--model NAME] [--device auto|cuda|cpu] [--language en|auto] ... <folder>
+# Thin wrapper: runs transcribe.py in this tool's venv, with the CUDA 12 cuBLAS/cuDNN
+# libraries from the venv on the library path (ctranslate2 loads them at runtime).
+set -euo pipefail
+# Only absolute PATH entries: never run a program from whatever folder this is started in.
+# (Done with shell builtins only, before any other program runs.)
+IFS=: read -ra _path <<<"$PATH"; PATH=""
+for _d in "${_path[@]}"; do [[ $_d == /* ]] && PATH+="${PATH:+:}$_d"; done
+unset _path _d
+umask 077
+TOOL_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+VENV="$TOOL_DIR/.venv"
+[[ -x $VENV/bin/python ]] || { echo "transcribe-call: venv missing; run $TOOL_DIR/install.sh" >&2; exit 1; }
+for d in "$VENV"/lib/python3*/site-packages/nvidia/{cublas,cudnn}/lib; do
+  [[ -d $d ]] && LD_LIBRARY_PATH="$d${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+done
+export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"
+# The only network access is the one-time model download from Hugging Face. Telemetry is
+# turned off: Hugging Face's, and ONNX Runtime's (it runs the voice-activity model and would
+# otherwise send usage data to Microsoft). transcribe.py sets the same variables itself.
+export HF_HUB_DISABLE_TELEMETRY=1 ORT_DISABLE_TELEMETRY=1
+# Model downloads need no account; don't send a stored Hugging Face token with them.
+export HF_HUB_DISABLE_IMPLICIT_TOKEN=1
+exec "$VENV/bin/python" "$TOOL_DIR/transcribe.py" "$@"

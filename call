@@ -1,0 +1,133 @@
+#!/usr/bin/env bash
+# call: the one command for the call recorder. It hands off to record-call,
+# transcribe-call and call-view in this folder (the MCP server uses those directly).
+set -uo pipefail
+# Only absolute PATH entries: never run a program from whatever folder this is started in.
+# (Done with shell builtins only, before any other program runs.)
+IFS=: read -ra _path <<<"$PATH"; PATH=""
+for _d in "${_path[@]}"; do [[ $_d == /* ]] && PATH+="${PATH:+:}$_d"; done
+unset _path _d
+
+DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+B=$'\033[1m' D=$'\033[2m' R=$'\033[0m'
+[[ -t 1 && -z ${NO_COLOR:-} ]] || B="" D="" R=""   # NO_COLOR: any non-empty value
+
+usage() {
+  cat <<EOF
+${B}call record NAME${R}        start recording (stop with Ctrl+C or ${B}call stop${R}), then transcribe
+${B}call stop${R}               stop the recording
+${B}call check${R}              5-second test: are both your mic and the call audio coming through?
+${B}call view${R} [NAME]        read the transcript as a chat (latest call if no NAME)
+${B}call list${R}               all recordings
+${B}call transcribe${R} [NAME]  transcribe a recording again
+
+NAME is a short name for the call, e.g. ${B}call record acme${R}. Saved in <recordings folder>/NAME/DATE_TIME/
+${D}Add --with "Alex Example" to record or view to show the other person's name.
+More options: call record --help, call transcribe --help. Settings: see README.md${R}
+EOF
+}
+
+# Python helpers get their arguments through argv, never through the code string, and run
+# isolated (-I), so nothing is imported from the current folder.
+py() { python3 -I - "$DIR" "$@"; }
+
+# Prints what's happening right now, if anything.
+status() {
+  py <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import callstore as cs
+f = cs.active_recording()
+if f:
+    print(f"● Recording now: {cs.ref_of(f)}   (stop with: call stop)\n")
+for t in cs.transcribing():
+    print(f"… Transcribing: {cs.ref_of(t)}\n")
+PY
+}
+
+# 'acme', 'acme/2000-01-01_1200', a path, or nothing (latest) -> full folder path.
+resolve() {
+  py "${1:-}" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import callstore as cs
+try:
+    print(cs.resolve(sys.argv[2] or None))
+except (LookupError, cs.SettingError) as e:
+    sys.exit(f"call: {e}")
+PY
+}
+
+active() {
+  py <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+import callstore as cs
+print(cs.active_recording() or "")
+PY
+}
+
+cmd="${1:-}"
+(($#)) && shift
+
+case "$cmd" in
+  record|rec|start)
+    case "${1:-}" in -h|--help) exec "$DIR/record-call" --help ;; esac
+    # --with NAME goes to record-call through the environment, so other users can't see the
+    # name in the process list.
+    args=()
+    while (($#)); do
+      case "$1" in
+        --with) [[ $# -ge 2 ]] || { echo "call: --with needs a name" >&2; exit 1; }
+                export CALL_RECORDER_WITH_NAME="$2"; shift ;;
+        --with=*) export CALL_RECORDER_WITH_NAME="${1#--with=}" ;;
+        --) args+=("$@"); break ;;
+        *) args+=("$1") ;;
+      esac
+      shift
+    done
+    # --record: always a recording, even for a label such as "stop".
+    # The user's --no-transcribe (if any) comes later and wins.
+    exec "$DIR/record-call" --record --transcribe "${args[@]}"
+    ;;
+  stop)
+    case "${1:-}" in -h|--help) echo "call stop: stop the running recording"; exit 0 ;; esac
+    exec "$DIR/record-call" stop ;;
+  check|test)
+    case "${1:-}" in -h|--help) echo "call check [--mic SOURCE] [--them SOURCE]: record 5 seconds and report both tracks' levels"; exit 0 ;; esac
+    exec "$DIR/record-call" --check "$@" ;;
+  view|show)
+    exec "$DIR/call-view" "$@" ;;
+  list|ls)
+    case "${1:-}" in -h|--help) echo "call list: all recordings, oldest first, with who, length and state"; exit 0 ;; esac
+    exec "$DIR/call-view" --list "$@" ;;
+  transcribe)
+    opts=() ref=""
+    while (($#)); do
+      case "$1" in
+        -h|--help)
+          echo "call transcribe [options] [NAME]   (NAME: a label, label/date_time, or nothing for the latest)"
+          echo "Options are those of transcribe-call below; FOLDER is filled in from NAME."; echo
+          exec "$DIR/transcribe-call" --help ;;
+        --model|--device|--compute-type|--language|--prompt)
+          [[ $# -ge 2 && -n $2 ]] || { echo "call: $1 needs a value" >&2; exit 1; }
+          opts+=("$1" "$2"); shift ;;
+        --) shift; ref="${1:-}"; break ;;
+        -*) opts+=("$1") ;;
+        *) ref="$1" ;;
+      esac
+      shift
+    done
+    folder=$(resolve "$ref") || exit 1
+    [[ $folder == "$(active)" ]] && { echo "call: that recording is still running; run 'call stop' first" >&2; exit 1; }
+    exec "$DIR/transcribe-call" "${opts[@]}" -- "$folder"
+    ;;
+  ""|help|-h|--help)
+    status
+    usage ;;
+  *)
+    echo "call: unknown command '$cmd'" >&2
+    echo >&2
+    usage >&2
+    exit 1 ;;
+esac

@@ -1,0 +1,17 @@
+# Local environment and caches
+.venv/
+__pycache__/
+*.pyc
+
+# Never commit recordings, transcripts or personal settings
+*.flac
+*.wav
+*.m4a
+*.mp3
+*.ogg
+transcript.*
+meta.json
+*.log
+config.env
+.env
+calls/
