@@ -15,6 +15,11 @@ trap '' TSTP TTIN TTOU
 # (Done with shell builtins only, before any other program runs.)
 IFS=: read -ra _path <<<"$PATH"; PATH=""
 for _d in "${_path[@]}"; do [[ $_d == /* ]] && PATH+="${PATH:+:}$_d"; done
+if [[ $OSTYPE == darwin* ]]; then   # apps start programs without Homebrew's folders on PATH
+  for _d in /usr/local/bin /opt/homebrew/bin; do
+    [[ ! -d $_d || :$PATH: == *":$_d:"* ]] || PATH="$_d:$PATH"
+  done
+fi
 unset _path _d
 
 TOOL_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
@@ -23,6 +28,10 @@ need() { [[ $# -ge 2 && -n $2 ]] || die "$1 needs a value"; }   # $1 = option, $
 # Python helpers run isolated (-I): nothing is imported from the current folder.
 store() { python3 -I "$TOOL_DIR/callstore.py" "$@"; }
 get() { store get "$1"; }
+
+MAC=0; [[ $OSTYPE == darwin* ]] && MAC=1
+# macOS: the capture helper that install.sh builds (the tests use a stand-in).
+CAPTURE="${CALL_RECORDER_CAPTURE_HELPER:-$TOOL_DIR/.build/call-capture}"
 
 RATE=16000                           # mono 16 kHz is what Whisper wants anyway
 CHECK_SECONDS=5
@@ -39,7 +48,7 @@ Usage: call record [NAME] [options]      (call check · call stop)
   --no-transcribe  don't transcribe automatically when it stops
   --mic SOURCE     record this input instead of the default one (setting: CALL_RECORDER_MIC)
   --them SOURCE    record this source instead of the default output's .monitor
-                   (setting: CALL_RECORDER_THEM)
+                   (setting: CALL_RECORDER_THEM; not on macOS, which records all system audio)
   --model NAME     Whisper model for the transcription
 Recordings stop by themselves after CALL_RECORDER_MAX_HOURS hours (default 4).
 EOF
@@ -80,7 +89,20 @@ STATEFILE="$RUN_DIR/recorder.folder" # folder of the running recording
 STARTEDFILE="$RUN_DIR/recorder.started" # written once ffmpeg is confirmed to be recording
 FFPIDFILE="$RUN_DIR/ffmpeg.pid"      # pid of its ffmpeg, so `stop` can always reach it
 LOCKFILE="$RUN_DIR/recorder.lock"    # held for as long as a recording runs
+READYFILE="$RUN_DIR/capture.ready"   # macOS: written by the capture helper once audio arrives
+CAPPIDFILE="$RUN_DIR/capture.pid"    # macOS: pid of the capture helper
 
+clear_state() { rm -f "$PIDFILE" "$STATEFILE" "$FFPIDFILE" "$STARTEDFILE" "$READYFILE" "$CAPPIDFILE"; }
+
+lock() {  # take the lock on descriptor 9, without waiting; it is held until 9 is closed everywhere
+  if ((MAC)); then store lock 9; else flock -n 9; fi
+}
+
+if ((MAC)); then
+start_time() { store proc-start "$1"; }
+is_recorder() { store is-recorder "$1" "${2:-}"; }
+is_our_ffmpeg() { store is-ffmpeg "$1" "$2"; }
+else
 start_time() {  # field 22 of /proc/PID/stat (the process start time)
   local s; s=$(cat "/proc/$1/stat" 2>/dev/null) || return 1
   s=${s##*) }
@@ -105,6 +127,7 @@ is_our_ffmpeg() {
   [[ $(start_time "$pid") == "$start" ]] || return 1
   [[ $(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null) == *"record-call (mic)"* ]]
 }
+fi
 
 # ---------------------------------------------------------------- stop
 if [[ $MODE == stop ]]; then
@@ -135,23 +158,32 @@ if [[ $MODE == stop ]]; then
   if [[ -n $ffpid ]] && is_our_ffmpeg "$ffpid" "$ffstart"; then
     echo "Stopping a recording whose recorder had exited (ffmpeg pid $ffpid)..."
     kill -INT -- "-$ffpid" 2>/dev/null || kill -INT "$ffpid"
-    rm -f "$PIDFILE" "$STATEFILE" "$FFPIDFILE" "$STARTEDFILE"
+    clear_state
     echo "Stopped."; exit 0
   fi
   # Clean up stale state only if no recorder holds the lock (one may be starting right now).
   exec 9>>"$LOCKFILE"
-  flock -n 9 || die "a recording is just starting; try again in a moment"
-  rm -f "$PIDFILE" "$STATEFILE" "$FFPIDFILE" "$STARTEDFILE"
+  lock || die "a recording is just starting; try again in a moment"
+  clear_state
   die "no recording is running"
 fi
 
 # ---------------------------------------------------------------- devices
 command -v ffmpeg >/dev/null || die "ffmpeg is not installed"
+if ((!MAC)); then
 command -v pactl  >/dev/null || die "pactl is not installed (pulseaudio-utils / libpulse)"
 command -v flock  >/dev/null || die "flock is not installed (util-linux)"
+fi
 
 [[ -n $MIC_SRC ]]  || MIC_SRC=$(get CALL_RECORDER_MIC)
 [[ -n $THEM_SRC ]] || THEM_SRC=$(get CALL_RECORDER_THEM)
+if ((MAC)); then
+  [[ -z $THEM_SRC ]] || die "--them and CALL_RECORDER_THEM can't be used on macOS: it always records everything the Mac plays"
+  THEM_SRC="system audio"
+  [[ -x $CAPTURE ]] || die "the macOS capture helper is not built; run $TOOL_DIR/install.sh"
+  MIC_WANTED="$MIC_SRC"   # empty: follow the default input, also when it changes during the recording
+  MIC_SRC=$("$CAPTURE" --resolve-mic "$MIC_WANTED") || exit 1
+else
 if [[ -z $MIC_SRC ]]; then
   MIC_SRC=$(pactl get-default-source 2>/dev/null) || die "cannot talk to the PulseAudio/PipeWire server"
 fi
@@ -165,6 +197,7 @@ for s in "$MIC_SRC" "$THEM_SRC"; do
   grep -qxF -- "$s" <<<"$SOURCES" || die "audio source '$s' not found (list them with: pactl list short sources)"
 done
 [[ $MIC_SRC == *.monitor ]] && echo "WARNING: the mic source '$MIC_SRC' is a monitor, not a microphone." >&2
+fi
 
 # Record both sources in ONE ffmpeg process so the two tracks start together.
 # PipeWire/PulseAudio does the downmix/resample to mono 16 kHz. Paths use the file: protocol
@@ -173,12 +206,42 @@ done
 #   Fills FFARGS. The format is given (-f flac): the outputs may be /dev/fd/N, with no extension.
 ffmpeg_args() {
   local mic=$1 them=$2; shift 2
+  if ((MAC)); then   # one stereo stream from the capture helper: left = mic, right = system audio
+    FFARGS=(-hide_banner -nostdin -loglevel warning -y
+      -f s16le -ar $RATE -ac 2 -i pipe:0
+      -map 0:a "$@" -af "pan=mono|c0=c0" -metadata "title=record-call (mic)"  -c:a flac -f flac "file:$mic"
+      -map 0:a "$@" -af "pan=mono|c0=c1" -metadata "title=record-call (them)" -c:a flac -f flac "file:$them")
+    return
+  fi
   FFARGS=(-hide_banner -nostdin -loglevel warning -y
     -f pulse -sample_rate $RATE -channels 1 -name "record-call (mic)"  -i "$MIC_SRC"
     -f pulse -sample_rate $RATE -channels 1 -name "record-call (them)" -i "$THEM_SRC"
     -map 0:a "$@" -c:a flac -f flac "file:$mic"
     -map 1:a "$@" -c:a flac -f flac "file:$them")
 }
+
+# macOS: becomes ffmpeg (same pid), reading from a capture helper it starts first. The helper
+# ends the stream when the recorder ($$) exits for any reason, and ffmpeg then finalizes the files.
+#   $1 = "session" (own session, like setsid) or "here", rest = ffmpeg arguments.
+mac_ffmpeg() {
+  exec python3 -I -c '
+import os, subprocess, sys
+where, pidfile, capture, ready, mic, recorder, *ffmpeg = sys.argv[1:]
+if where == "session":
+    os.setsid()
+r, w = os.pipe()
+helper = subprocess.Popen([capture, "--ready-file", ready, "--mic", mic, "--watch-pid", recorder],
+                          stdin=subprocess.DEVNULL, stdout=w)
+os.close(w)
+with open(pidfile, "w") as f:
+    f.write(str(helper.pid))
+os.dup2(r, 0)
+os.execvp("ffmpeg", ["ffmpeg", *ffmpeg])
+' "$1" "$CAPPIDFILE" "$CAPTURE" "$READYFILE" "$MIC_WANTED" $$ "${@:2}"
+}
+
+# macOS: why nothing was recorded: the capture helper's message, else everything in the log.
+capture_error() { grep -v '^\[' "$1" >&2 || cat "$1" >&2; }
 
 printable() { printf '%s' "$1" | tr -cd '[:print:]'; }   # device names, shown without escapes
 
@@ -209,7 +272,13 @@ if [[ $MODE == check ]]; then
   trap 'rm -rf "$tmp"' EXIT
   echo "Recording ${CHECK_SECONDS}s test. Talk into your mic and play something in the call/browser..."
   ffmpeg_args "$tmp/mic.flac" "$tmp/them.flac" -t $CHECK_SECONDS
+  if ((MAC)); then
+    CAPPIDFILE="$tmp/capture.pid" READYFILE="$tmp/capture.ready"
+    (mac_ffmpeg here "${FFARGS[@]}") 2>"$tmp/ffmpeg.log"
+    [[ -f $READYFILE ]] || { capture_error "$tmp/ffmpeg.log"; die "no audio could be recorded"; }
+  else
   ffmpeg "${FFARGS[@]}" 2>"$tmp/ffmpeg.log" || { grep -v 'Guessed Channel' "$tmp/ffmpeg.log" >&2; die "ffmpeg failed"; }
+  fi
   echo "Peak levels (anything below ${SILENT_DB} dB counts as silent):"
   level_report "mic"  "$tmp/mic.flac"  "$MIC_SRC"
   level_report "them" "$tmp/them.flac" "$THEM_SRC"
@@ -219,7 +288,7 @@ fi
 # ---------------------------------------------------------------- record
 # One recording at a time: the lock is held until this script (and its ffmpeg) exit.
 exec 9>>"$LOCKFILE"
-flock -n 9 || die "a recording is already running; stop it with: call stop"
+lock || die "a recording is already running; stop it with: call stop"
 
 MAX_HOURS=$(get CALL_RECORDER_MAX_HOURS)
 [[ $MAX_HOURS =~ ^[0-9]+([.][0-9]+)?$ ]] && awk -v h="$MAX_HOURS" 'BEGIN{exit !(h > 0)}' \
@@ -233,7 +302,7 @@ OUT=$(store new-recording "$LABEL") || exit 1
 LABEL=$(basename -- "$(dirname -- "$OUT")")
 
 echo "$$ $(start_time $$)" >"$PIDFILE"
-rm -f "$FFPIDFILE" "$STARTEDFILE"
+rm -f "$FFPIDFILE" "$STARTEDFILE" "$READYFILE" "$CAPPIDFILE"
 echo "$OUT" >"$STATEFILE"   # from here on, `call` and the MCP server report it as recording
 
 # meta.json: who/what this call was (call-view and the MCP server read it). The name goes
@@ -251,7 +320,14 @@ PY
 # Stop requests that arrive before ffmpeg runs are remembered and applied right after.
 FFPID=""
 STOPPING=0
-stop_recording() { STOPPING=1; [[ -n $FFPID ]] && kill -INT "$FFPID" 2>/dev/null; }
+stop_recording() { STOPPING=1; [[ -n $FFPID ]] && stop_ffmpeg; }
+stop_ffmpeg() {
+  # macOS: stop the capture helper (a child of ffmpeg); ffmpeg finishes at the end of the stream.
+  local cap=""
+  ((MAC)) && [[ -s $CAPPIDFILE ]] && read -r cap <"$CAPPIDFILE"
+  [[ $cap =~ ^[0-9]+$ ]] && kill -0 "$FFPID" 2>/dev/null && kill -INT "$cap" 2>/dev/null && return
+  kill -INT "$FFPID" 2>/dev/null
+}
 trap stop_recording INT TERM HUP
 
 # setsid: ffmpeg gets its own session, so Ctrl+C reaches only this script, which then
@@ -264,13 +340,18 @@ command -v setpriv >/dev/null && DEATHSIG=(setpriv --pdeathsig INT --)
 # else planted there is caught below), and ffmpeg writes through the open descriptors.
 set -C
 { exec 3>"$OUT/mic.flac" 4>"$OUT/them.flac"; } 2>/dev/null && [[ -f /dev/fd/3 && -f /dev/fd/4 ]] \
-  || { set +C; exec 3>&- 4>&-; rm -f "$PIDFILE" "$STATEFILE"; die "cannot create new files in $OUT"; }
+  || { set +C; exec 3>&- 4>&-; clear_state; die "cannot create new files in $OUT"; }
 ffmpeg_args /dev/fd/3 /dev/fd/4 -t "$MAX_SECONDS"
-setsid "${DEATHSIG[@]}" ffmpeg "${FFARGS[@]}" 2>"$OUT/ffmpeg.log" &
+if ((MAC)); then
+  mac_ffmpeg session "${FFARGS[@]}" 2>"$OUT/ffmpeg.log" &
+else
+  setsid ${DEATHSIG[@]+"${DEATHSIG[@]}"} ffmpeg "${FFARGS[@]}" 2>"$OUT/ffmpeg.log" &
+fi
 FFPID=$!
 set +C
 exec 3>&- 4>&-
 echo "$FFPID $(start_time "$FFPID")" >"$FFPIDFILE"   # at once, so `stop` can always find it
+if ((!MAC)); then
 # setsid only forks when it is a process-group leader; make sure we hold ffmpeg's pid.
 for _ in 1 2 3 4 5; do
   [[ $(cat "/proc/$FFPID/comm" 2>/dev/null) == ffmpeg ]] && break
@@ -279,9 +360,28 @@ for _ in 1 2 3 4 5; do
   fi
   sleep 0.1
 done
+fi
 echo "$FFPID $(start_time "$FFPID")" >"$FFPIDFILE"
-((STOPPING)) && kill -INT "$FFPID" 2>/dev/null
+((STOPPING)) && stop_ffmpeg
 
+if ((MAC)); then
+  # Started means that audio is arriving. macOS may first ask for permission, which takes a while.
+  for ((i = 0; i < 600; i++)); do
+    [[ -f $READYFILE ]] && break
+    kill -0 "$FFPID" 2>/dev/null || break
+    ((STOPPING && i % 10 == 9)) && stop_ffmpeg   # a stop that came before the helper ran
+    sleep 0.2
+  done
+  if [[ ! -f $READYFILE ]] || ! kill -0 "$FFPID" 2>/dev/null; then
+    kill -INT -- "-$FFPID" 2>/dev/null
+    clear_state
+    capture_error "$OUT/ffmpeg.log"
+    rm -rf -- "$OUT"
+    rmdir -- "$(dirname -- "$OUT")" 2>/dev/null
+    ((STOPPING)) && die "stopped before any audio arrived; nothing recorded"
+    die "no audio arrived; nothing recorded"
+  fi
+else
 sleep 0.8
 # Only a running ffmpeg of ours counts as started (not some other process, and not a zombie).
 if ((!STOPPING)) && { ! kill -0 "$FFPID" 2>/dev/null || [[ $(cat "/proc/$FFPID/stat" 2>/dev/null) == *") Z "* ]] \
@@ -290,16 +390,20 @@ if ((!STOPPING)) && { ! kill -0 "$FFPID" 2>/dev/null || [[ $(cat "/proc/$FFPID/s
   # ffmpeg leads its own session: make sure nothing of it is left running, then remove the
   # half-made folder so it doesn't show up as a recording.
   kill -0 "$FFPID" 2>/dev/null && kill -INT -- "-$FFPID" 2>/dev/null
-  rm -f "$PIDFILE" "$STATEFILE" "$FFPIDFILE" "$STARTEDFILE"
+  clear_state
   cat "$OUT/ffmpeg.log" >&2
   rm -rf -- "$OUT"
   rmdir -- "$(dirname -- "$OUT")" 2>/dev/null   # the label folder too, if it is now empty
   die "ffmpeg exited immediately; nothing recorded"
 fi
+fi
 echo "$OUT" >"$STARTEDFILE"   # ffmpeg is recording: the MCP server waits for this
-NOTIFY=$(get CALL_RECORDER_NOTIFY)
-if [[ ${NOTIFY,,} =~ ^[[:space:]]*(1|true|yes|on)[[:space:]]*$ ]]; then
-  if command -v notify-send >/dev/null; then
+NOTIFY=$(get CALL_RECORDER_NOTIFY | tr '[:upper:]' '[:lower:]')
+if [[ $NOTIFY =~ ^[[:space:]]*(1|true|yes|on)[[:space:]]*$ ]]; then
+  if ((MAC)); then
+    osascript -e 'display notification "Recording your mic and everything you hear. Stop with: call stop" with title "Recording started"' \
+      >/dev/null 2>&1 9>&- &
+  elif command -v notify-send >/dev/null; then
     notify-send -a call-recorder "Recording started" "Recording your mic and everything you hear. Stop with: call stop" \
       >/dev/null 2>&1 9>&- &
   else
@@ -339,12 +443,13 @@ echo "Stopping... finalizing files."
 
 if ((!STOPPING)); then
   echo "NOTE: ffmpeg stopped on its own (exit $FFSTATUS): the time limit was reached, or see ffmpeg.log if one is kept" >&2
+  ((MAC)) && grep '^call-capture: ' "$OUT/ffmpeg.log" >&2
 fi
 
 # From here on, everything written into the recording folder goes to a new file of our own
 # that is then renamed into place: renaming replaces a symlink planted under the final name
 # instead of writing through it.
-put() { mv -fT -- "$1" "$OUT/$2"; }   # $1 = new file in $OUT, $2 = final name
+put() { if ((MAC)); then store rename "$1" "$OUT/$2"; else mv -fT -- "$1" "$OUT/$2"; fi; }   # $1 = new file in $OUT, $2 = final name
 is_audio() { [[ -f $1 && ! -L $1 && -s $1 ]]; }
 
 ok=1
@@ -376,7 +481,7 @@ if [[ -f $OUT/ffmpeg.log && ! -L $OUT/ffmpeg.log ]]; then
   grep -v 'Guessed Channel Layout' "$OUT/ffmpeg.log" >"$clog" || true
   if [[ -s $clog ]]; then put "$clog" ffmpeg.log; else rm -f -- "$clog" "$OUT/ffmpeg.log"; fi
 fi
-rm -f "$PIDFILE" "$STATEFILE" "$FFPIDFILE" "$STARTEDFILE"
+clear_state
 exec 9>&-   # release the lock: a new recording may start now
 
 d=$(duration "$OUT/mic.flac"); d=${d%.*}; d=${d:-0}
@@ -387,6 +492,6 @@ level_report "them" "$OUT/them.flac" "$THEM_SRC"
 trap - INT TERM HUP   # Ctrl+C works again (ignored signals would carry over into exec)
 if ((TRANSCRIBE)); then
   echo
-  exec "$TOOL_DIR/transcribe-call" "${MODEL_ARGS[@]}" -- "$OUT"
+  exec "$TOOL_DIR/transcribe-call" ${MODEL_ARGS[@]+"${MODEL_ARGS[@]}"} -- "$OUT"
 fi
 ((ok)) || exit 1

@@ -43,6 +43,7 @@ VERSION = "1.0.0"
 # from whatever folder the MCP client was started in.
 os.environ["PATH"] = os.pathsep.join(
     p for p in os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin").split(os.pathsep) if p.startswith("/"))
+cs.add_homebrew_path()
 
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)

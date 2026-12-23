@@ -22,6 +22,7 @@ from pathlib import Path
 os.environ["PATH"] = os.pathsep.join(p for p in os.environ.get("PATH", "").split(os.pathsep) if p.startswith("/"))
 sys.path.insert(0, str(Path(os.path.realpath(__file__)).parent))
 import callstore as cs  # noqa: E402
+cs.add_homebrew_path()
 
 RESET, BOLD, DIM = "\033[0m", "\033[1m", "\033[2m"
 COLORS = {"Them": "\033[36m", "Me": "\033[32m"}  # cyan / green

@@ -5,8 +5,9 @@ import sys
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
-from helpers import ROOT, IsolatedTest
+from helpers import ROOT, IsolatedTest, command_line
 
 import callstore as cs
 
@@ -86,6 +87,13 @@ class ConfigTest(IsolatedTest):
 
 
 class RuntimeDirTest(IsolatedTest):
+    def set_temp_dir(self):
+        """Make self.tmp the fallback: $TMPDIR, or on macOS the user's own temporary folder."""
+        os.environ["TMPDIR"] = "/elsewhere" if cs.MACOS else str(self.tmp)
+        patcher = mock.patch.object(cs, "mac_temp_dir", lambda: str(self.tmp))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_private(self):
         d = cs.runtime_dir()
         self.assertEqual(d.stat().st_mode & 0o777, 0o700)
@@ -99,12 +107,12 @@ class RuntimeDirTest(IsolatedTest):
 
     def test_no_xdg_runtime_dir(self):
         del os.environ["XDG_RUNTIME_DIR"]
-        os.environ["TMPDIR"] = str(self.tmp)
+        self.set_temp_dir()
         self.assertEqual(cs.runtime_dir(), self.tmp / f"call-recorder-{os.getuid()}")
 
     def test_refuses_symlink(self):
         del os.environ["XDG_RUNTIME_DIR"]
-        os.environ["TMPDIR"] = str(self.tmp)
+        self.set_temp_dir()
         (self.tmp / "elsewhere").mkdir()
         (self.tmp / f"call-recorder-{os.getuid()}").symlink_to(self.tmp / "elsewhere")
         with self.assertRaises(cs.SettingError):
@@ -121,7 +129,7 @@ class RuntimeDirTest(IsolatedTest):
         p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "record-call (mic)"])
         try:
             for _ in range(50):
-                if cs.proc_start_time(p.pid) and b"record-call" in Path(f"/proc/{p.pid}/cmdline").read_bytes():
+                if cs.proc_start_time(p.pid) and b"record-call" in command_line(p.pid):
                     break
                 time.sleep(0.05)
             (cs.runtime_dir() / "ffmpeg.pid").write_text(f"{p.pid} {cs.proc_start_time(p.pid)}\n")

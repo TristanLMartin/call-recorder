@@ -1,10 +1,10 @@
 # call-recorder
 
-Record calls on a Linux desktop (a video call in the browser, or anything else that plays
+Record calls on a Linux desktop or a Mac (a video call in the browser, or anything else that plays
 through your speakers or headphones) as **two separate local tracks**, your microphone and
 everything you hear, then transcribe them locally with
 [faster-whisper](https://github.com/SYSTRAN/faster-whisper) into a `Me:` / `Them:` transcript.
-Audio only, no screen capture. Useful for your own meetings, podcasts, lessons, or any call
+Audio only: no picture of your screen is recorded. Useful for your own meetings, podcasts, lessons, or any call
 that everyone has agreed to have recorded.
 
 Recordings and transcripts stay on your computer. The tool's only network access is
@@ -18,10 +18,15 @@ transcripts it reads.
 
 ## How it works
 
-1. `call record NAME` starts one `ffmpeg` process that records two PulseAudio/PipeWire
-   sources at once: your default input (mic) and the `.monitor` of your default output
-   (everything you hear). Both are captured as mono 16 kHz audio and saved as FLAC; because one
-   process records both, the tracks stay in sync.
+1. `call record NAME` starts one `ffmpeg` process that records your mic and everything you
+   hear at once, as mono 16 kHz FLAC. Because one process records both, the tracks stay in sync.
+   - **Linux:** it reads two PulseAudio/PipeWire sources, your default input and the
+     `.monitor` of your default output.
+   - **macOS:** it reads one stereo stream (left = mic, right = system audio) from a small
+     helper, `call-capture`, that uses Apple's ScreenCaptureKit. No virtual audio device
+     (BlackHole, Multi-Output Device) is needed, and it doesn't matter which speakers or
+     headphones you use. The helper places both sides by their timestamps and fills gaps with
+     silence. See [macOS](#macos).
 2. When you stop (Ctrl+C or `call stop`), the files are finalized and verified, and a mixed
    `mix.m4a` is made for listening back.
 3. `transcribe.py` runs Whisper on each track separately, with word timestamps and voice
@@ -33,11 +38,17 @@ transcripts it reads.
 
 ## Requirements
 
+**On both:** `ffmpeg` and `ffprobe`; Python 3.11 or newer, with `venv`.
+
+**macOS:** macOS 15 or newer, and a Swift compiler to build the capture helper: Xcode or its
+Command Line Tools (`xcode-select --install`). With Homebrew: `brew install ffmpeg python`.
+The scripts work with the bash 3.2 that macOS includes.
+
+**Linux:**
+
 - Linux with **PipeWire** (with `pipewire-pulse`) or **PulseAudio**, and `pactl`
-- `ffmpeg` and `ffprobe`
 - `flock` and `setsid` (util-linux, installed almost everywhere), bash 4.4 or newer
-- Python 3.11 or newer, with `venv` (Ubuntu 22.04 ships 3.10: use 24.04 or newer, or install
-  a newer Python)
+- Ubuntu 22.04 ships Python 3.10: use 24.04 or newer, or install a newer Python
 - Optional: an NVIDIA GPU (transcription also works on the CPU, more slowly); `notify-send`
   (libnotify) for a notification when a recording starts; `setpriv` (util-linux) so ffmpeg
   stops cleanly if the recorder is killed; `pgrep` (procps)
@@ -51,11 +62,13 @@ On Arch: `sudo pacman -S ffmpeg libpulse python`.
 Clone this repository, then in its folder:
 
 ```bash
-./install.sh          # creates .venv/ and links `call` into ~/.local/bin
+./install.sh          # creates .venv/, links `call` into ~/.local/bin (on a Mac, also builds the helper)
 call check            # 5-second test: talk, and play any video, while it runs
 call record acme      # record a call labeled "acme"; Ctrl+C to stop, then it transcribes
 call view acme        # read the transcript
 ```
+
+On a Mac, the first `call check` asks for two permissions; see [macOS](#macos).
 
 If your shell says `call: command not found`, `~/.local/bin` is not on your `PATH`: add it,
 or run `./call` from this folder instead.
@@ -92,7 +105,8 @@ nothing (the latest call of all).
 call record acme --with "Alex Example"   # --with names the other person (optional)
 call record --no-transcribe acme         # transcribe later
 call record --model small.en acme        # model for the transcription that follows
-call record --mic SOURCE --them SOURCE   # record other devices (see `pactl list short sources`)
+call record --mic SOURCE --them SOURCE   # Linux: record other devices (see `pactl list short sources`)
+call record --mic "MacBook Pro Microphone"   # macOS: always this mic (see `.build/call-capture --list-mics`)
 call transcribe --model small.en acme    # another model
 call transcribe --device cpu acme        # force the CPU
 call transcribe --language auto acme     # detect the language
@@ -127,7 +141,7 @@ name goes into `unlabeled/`. Files are created readable by you only.
 | `transcript.md` | the transcript: `[00:01:05] Them: ...` |
 | `transcript.json` | Whisper segments per track, merged segments, removed echo |
 | `transcript.prev.json` | the previous transcript, kept when you transcribe or rebuild again |
-| `ffmpeg.log`, `verify-mic.log`, `verify-them.log` | only if ffmpeg reported a problem |
+| `ffmpeg.log`, `verify-mic.log`, `verify-them.log` | only if ffmpeg reported a problem (on macOS also if the mic changed or the capture restarted) |
 | `transcribe.log` | output of a transcription started by the MCP server |
 | `.transcribe.lock` | lets only one transcription of a recording run at a time |
 
@@ -154,6 +168,37 @@ name goes into `unlabeled/`. Files are created readable by you only.
   words of the question is kept. Runs of 4+ genuine words in an echo segment are kept.
   `--keep-echo` turns this off. Headphones avoid the problem.
 
+## macOS
+
+**Permissions.** macOS gives permissions to the app you run `call` from (Terminal, iTerm,
+VS Code, or the AI app that starts the MCP server), not to `call` itself. That app needs both, in
+System Settings → Privacy & Security:
+
+- **Microphone**
+- **Screen & System Audio Recording** (macOS has one permission for the screen and the system
+  audio; call-recorder takes only the audio)
+
+macOS asks the first time. Quit and reopen the app after allowing them. If either is missing,
+`call check` and `call record` stop with an error that names it, and nothing is saved. macOS
+shows its recording indicator in the menu bar while a recording runs, and may ask again from
+time to time whether to keep allowing it.
+
+**Devices.** `them` is everything the Mac plays, whatever it plays to, so there is no `--them`
+on macOS (`--them` and `CALL_RECORDER_THEM` are refused). The mic is the default input. If that
+changes during a recording, for example because AirPods connect or disconnect, the recording
+follows it, with a short silence during the switch. With `--mic NAME` (or `CALL_RECORDER_MIC`) it
+stays on that mic and uses the default input only while that mic is missing.
+
+**When it says RECORDING,** audio is already arriving from both the mic and the system.
+
+**Stopping.** Ctrl+C and `call stop` work as on Linux. If the recorder is killed, the helper
+notices and the audio files are still finished properly (without `mix.m4a`).
+
+**Transcription** runs on the CPU (there is no CUDA on a Mac), so the default model is
+`medium.en`. Use `--model small.en` if that is too slow.
+
+After updating call-recorder, run `./install.sh` again to rebuild the helper.
+
 ## Configuration
 
 Settings come from environment variables or a config file. To use a file, copy the example
@@ -174,11 +219,11 @@ override the file, and command-line options override both.
 | Setting | Required | Default | What it does |
 | --- | --- | --- | --- |
 | `CALL_RECORDER_DIR` | no | `~/calls` | Folder for recordings and transcripts. A relative path is relative to your home folder. Must not be `/` or your home folder itself; it and the folders above it must not be writable by other users (sticky folders like `/tmp` are fine). |
-| `CALL_RECORDER_MIC` | no | system default input | PulseAudio/PipeWire source for your microphone, e.g. `alsa_input.usb-EXAMPLE.analog-stereo`. Same as `--mic`. |
-| `CALL_RECORDER_THEM` | no | default output's `.monitor` | Source for everything you hear, e.g. `alsa_output.usb-EXAMPLE.analog-stereo.monitor`. Same as `--them`. |
+| `CALL_RECORDER_MIC` | no | system default input | PulseAudio/PipeWire source for your microphone, e.g. `alsa_input.usb-EXAMPLE.analog-stereo`; on macOS a microphone's name or ID. Same as `--mic`. |
+| `CALL_RECORDER_THEM` | no | default output's `.monitor` | Source for everything you hear, e.g. `alsa_output.usb-EXAMPLE.analog-stereo.monitor`. Same as `--them`. Linux only. |
 | `CALL_RECORDER_WITH_NAME` | no | empty | Who the next recording is with; what `call record --with` sets. Environment only. |
 | `CALL_RECORDER_MAX_HOURS` | no | `4` | A recording stops by itself after this many hours. |
-| `CALL_RECORDER_NOTIFY` | no | `1` | `1` shows a desktop notification (`notify-send`, if installed) when a recording starts; `0` doesn't. |
+| `CALL_RECORDER_NOTIFY` | no | `1` | `1` shows a desktop notification (`notify-send`, if installed; built in on macOS) when a recording starts; `0` doesn't. |
 | `CALL_RECORDER_MODEL` | no | `large-v3` on GPU; `medium.en`/`medium` on CPU | Whisper model name, e.g. `small.en`, `tiny.en`. |
 | `CALL_RECORDER_DEVICE` | no | `auto` | `auto`, `cuda` or `cpu`. |
 | `CALL_RECORDER_COMPUTE_TYPE` | no | `float16` on GPU, `int8` on CPU | CTranslate2 compute type. |
@@ -241,7 +286,7 @@ Things to know:
   (a web page, an email, or a transcript) into calling tools. Only set
   `CALL_RECORDER_MCP_ALLOW_RECORD=1` if you want that, and keep your client's tool-approval
   prompts on for `start_recording` and `check_audio` (both are marked as destructive tools).
-  If `notify-send` is installed, every recording (not the 5-second check) shows a desktop
+  On macOS, or if `notify-send` is installed, every recording (not the 5-second check) shows a desktop
   notification unless `CALL_RECORDER_NOTIFY=0`, and every recording stops after
   `CALL_RECORDER_MAX_HOURS`. If a recording doesn't start in time, the server stops it
   again before reporting the failure.
@@ -265,6 +310,11 @@ Things to know:
 ## A track is silent
 
 Run `call check` and look at which track is silent.
+
+**On a Mac:** `them` is silent when nothing was playing, so play a video during the check. If
+`mic` is silent, look at System Settings → Sound → Input: the right mic must be selected and its
+level must move when you talk. A missing permission is reported as an error, not as silence.
+The rest of this section is for Linux.
 
 **`them` is silent.** The call audio isn't going to the default output. This is common when
 headphones or a USB/Bluetooth headset is its own output device and the browser plays to it.
@@ -298,9 +348,10 @@ disappeared.
 
 ## Tests
 
-The tests need no audio hardware, no GPU and no network: they use a fake `pactl`, fake
-`ffmpeg`/`ffprobe` programs, made-up transcripts in temporary folders and, if ffmpeg is
-installed, the real ffmpeg recording generated tones. They never touch your real recordings.
+The tests need no audio hardware, no GPU and no network: they use a fake `pactl` (on
+macOS, a fake capture helper), fake `ffmpeg`/`ffprobe` programs, made-up transcripts in temporary folders and, if ffmpeg is
+installed, the real ffmpeg recording generated tones. On macOS they also check how the capture
+helper handles gaps, device changes and clock drift, with made-up audio buffers. They never touch your real recordings.
 
 ```bash
 python3 -m unittest discover -s tests -v          # standard library only; skips the MCP tests
@@ -330,7 +381,8 @@ CALL_RECORDER_TEST_WHISPER=1 .venv/bin/python -m unittest discover -s tests -p '
   recording runs; `recorder.lock` and the last `mcp-record.log` afterwards) are kept in
   `$XDG_RUNTIME_DIR/call-recorder/`; without `XDG_RUNTIME_DIR`, in
   `/run/user/<uid>/call-recorder/` if that exists, else in `$TMPDIR` (or `/tmp`)
-  `/call-recorder-<uid>/`.
+  `/call-recorder-<uid>/`. On macOS that is your private temporary folder (`/var/folders/...`),
+  which also holds `capture.pid` and `capture.ready` while a recording runs.
 - **Shared computers:** other users can usually see running commands, which include the
   recording's label and folder path, and names you type on the command line (`call record
   --with` briefly, `call view --with` while the viewer is open). Use neutral labels there, and
@@ -355,7 +407,8 @@ CALL_RECORDER_TEST_WHISPER=1 .venv/bin/python -m unittest discover -s tests -p '
 | `call-view` | chat-style transcript viewer |
 | `callstore.py` | shared helpers: settings, finding recordings, names, turns, state |
 | `mcp_server.py` | MCP server (stdio) |
-| `install.sh` | venv + dependencies + `call` link |
+| `macos/` | Swift source of the macOS capture helper, built into `.build/call-capture` |
+| `install.sh` | venv + dependencies + `call` link (macOS: builds the helper) |
 | `requirements.txt`, `requirements-cuda.txt` | Python dependencies; CUDA runtime wheels for NVIDIA GPUs |
 | `config.example.env` | every setting with its default |
 | `tests/` | unit and integration tests |

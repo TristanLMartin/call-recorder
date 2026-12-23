@@ -6,7 +6,7 @@ import time
 import unittest
 from pathlib import Path
 
-from helpers import IsolatedTest, make_fake_tools
+from helpers import IsolatedTest, command_line, make_fake_tools
 
 try:
     import mcp  # noqa: F401
@@ -102,7 +102,7 @@ class McpTest(IsolatedTest):
         self.assertIn("RECORDING", out)
         self.assertIn("agreed to be recorded", out)
         pid = int(self.m.cs.pidfile().read_text().split()[0])
-        self.assertNotIn(b"Alex", Path(f"/proc/{pid}/cmdline").read_bytes())
+        self.assertNotIn(b"Alex", command_line(pid))
         self.assertIn("Recording: acme/", self.m.recording_status())
         self.fails("already running", self.m.start_recording, "other")
         time.sleep(1.0)

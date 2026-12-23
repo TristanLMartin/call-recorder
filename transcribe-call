@@ -7,6 +7,11 @@ set -euo pipefail
 # (Done with shell builtins only, before any other program runs.)
 IFS=: read -ra _path <<<"$PATH"; PATH=""
 for _d in "${_path[@]}"; do [[ $_d == /* ]] && PATH+="${PATH:+:}$_d"; done
+if [[ $OSTYPE == darwin* ]]; then   # apps start programs without Homebrew's folders on PATH
+  for _d in /usr/local/bin /opt/homebrew/bin; do
+    [[ ! -d $_d || :$PATH: == *":$_d:"* ]] || PATH="$_d:$PATH"
+  done
+fi
 unset _path _d
 umask 077
 TOOL_DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"

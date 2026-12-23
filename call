@@ -6,6 +6,11 @@ set -uo pipefail
 # (Done with shell builtins only, before any other program runs.)
 IFS=: read -ra _path <<<"$PATH"; PATH=""
 for _d in "${_path[@]}"; do [[ $_d == /* ]] && PATH+="${PATH:+:}$_d"; done
+if [[ $OSTYPE == darwin* ]]; then   # apps start programs without Homebrew's folders on PATH
+  for _d in /usr/local/bin /opt/homebrew/bin; do
+    [[ ! -d $_d || :$PATH: == *":$_d:"* ]] || PATH="$_d:$PATH"
+  done
+fi
 unset _path _d
 
 DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
@@ -88,7 +93,7 @@ case "$cmd" in
     done
     # --record: always a recording, even for a label such as "stop".
     # The user's --no-transcribe (if any) comes later and wins.
-    exec "$DIR/record-call" --record --transcribe "${args[@]}"
+    exec "$DIR/record-call" --record --transcribe ${args[@]+"${args[@]}"}
     ;;
   stop)
     case "${1:-}" in -h|--help) echo "call stop: stop the running recording"; exit 0 ;; esac
@@ -120,7 +125,7 @@ case "$cmd" in
     done
     folder=$(resolve "$ref") || exit 1
     [[ $folder == "$(active)" ]] && { echo "call: that recording is still running; run 'call stop' first" >&2; exit 1; }
-    exec "$DIR/transcribe-call" "${opts[@]}" -- "$folder"
+    exec "$DIR/transcribe-call" ${opts[@]+"${opts[@]}"} -- "$folder"
     ;;
   ""|help|-h|--help)
     status
