@@ -195,8 +195,12 @@ def _start_transcription(folder: Path) -> tuple[bool, str]:
 
 
 def _who(turn: dict) -> str:
-    """'Me' or 'Them', with the display name in brackets, so a name can never pass for a role."""
+    """'Me', 'Them' or 'Speaker N' (one of the people on their side), with the display name in
+    brackets, so a name can never pass for a role."""
     name = turn["name"]
+    if turn.get("voice"):
+        role = f"Speaker {turn['voice']}"
+        return role if name == role else f"{role} ({name})"
     return turn["speaker"] if name == turn["speaker"] else f"{turn['speaker']} ({name})"
 
 
@@ -344,8 +348,9 @@ def get_transcript(recording: str | None = None, start: str | None = None, end: 
 
     recording: '<label>' (latest call for it), '<label>/<date_time>', or omit for the latest call.
     start/end: optional time window like '00:05:00' or '12:30'.
-    format: 'text' (one '[hh:mm:ss] Me|Them (name): ...' line per turn) or 'json' (turns with
-    start/end seconds).
+    format: 'text' (one '[hh:mm:ss] Me|Them|Speaker N (name): ...' line per turn) or 'json' (turns
+    with start/end seconds). 'Speaker N' are the people on the other side when there were several;
+    a speaker model tells them apart, and it makes mistakes.
     """
     if format not in ("text", "json"):
         raise Failed("format must be 'text' or 'json'.")
@@ -426,14 +431,25 @@ def transcribe_recording(recording: str | None = None, rebuild_only: bool = Fals
 
 
 @_tool(CHANGES)
-def set_call_names(recording: str | None = None, with_name: str | None = None, me_name: str | None = None) -> str:
-    """Set who the other person was (with_name) and/or the user's display name for one recording."""
+def set_call_names(recording: str | None = None, with_name: str | None = None, me_name: str | None = None,
+                   speakers: dict[str, str] | None = None) -> str:
+    """Set who the other person was (with_name) and/or the user's display name for one recording.
+
+    speakers: names for numbered speakers, like {"1": "Alex", "2": "Sam"} (an empty name removes it).
+    """
     folder = cs.resolve(recording)
+    if speakers:
+        try:
+            cs.name_voices(folder, speakers)
+        except (OSError, ValueError) as e:
+            raise Failed(str(e) if isinstance(e, ValueError) else "that recording has no transcript yet") from None
     changes = {k: cs.clean_text(v, 200) for k, v in (("with", with_name), ("me", me_name)) if v and cs.clean_text(v)}
-    if not changes:
+    if not changes and not speakers:
         return "Nothing to change."
-    cs.save_meta(folder, **changes)
-    return f"{cs.ref_of(folder)}: " + ", ".join(f"{k} = {v}" for k, v in changes.items())
+    if changes:
+        cs.save_meta(folder, **changes)
+    changes.update({f"speaker {n}": name for n, name in cs.voice_names(folder).items()} if speakers else {})
+    return f"{cs.ref_of(folder)}: " + (", ".join(f"{k} = {v}" for k, v in changes.items()) or "names removed")
 
 
 if __name__ == "__main__":

@@ -48,6 +48,11 @@ DEFAULTS = {
     "CALL_RECORDER_COMPUTE_TYPE": "",
     "CALL_RECORDER_LANGUAGE": "en",
     "CALL_RECORDER_PROMPT": "Hello, everyone. Let's begin.",
+    "CALL_RECORDER_VOICES": "1",
+    "CALL_RECORDER_VOICE_MODEL": "",
+    "CALL_RECORDER_VOICE_SEGMENTATION": "",
+    "CALL_RECORDER_VOICE_SIMILARITY": "",
+    "CALL_RECORDER_VOICE_COMMAND": "",
     "CALL_RECORDER_ME_NAME": "Me",
     "CALL_RECORDER_MCP_ALLOW_RECORD": "0",
     "CALL_RECORDER_TRANSCRIBE_WRAPPER": "",
@@ -463,6 +468,44 @@ def names(folder: Path) -> dict[str, str]:
     return {"Me": me or "Me", "Them": them}
 
 
+MAX_VOICES = 100
+
+
+def voice_number(x) -> int | None:
+    """x if it is a valid number of a voice on the 'them' track, else None."""
+    return x if isinstance(x, int) and not isinstance(x, bool) and 1 <= x <= MAX_VOICES else None
+
+
+def voice_names(folder: Path) -> dict[int, str]:
+    """The names given to numbered voices: {1: 'Alex', ...}. Voices without a name are left out."""
+    saved = load_meta(folder).get("voices")
+    out = {}
+    for k, v in saved.items() if isinstance(saved, dict) else ():
+        n = voice_number(int(k)) if isinstance(k, str) and re.fullmatch(r"[0-9]{1,3}", k) else None
+        name = clean_text(v, 200) if isinstance(v, str) else ""
+        if n and name:
+            out[n] = name
+    return out
+
+
+def name_voices(folder: Path, given: dict[str, str]) -> dict[int, str]:
+    """Save names for numbered voices ({'1': 'Alex'}; an empty name removes one) and put them in
+    transcript.md. Raises ValueError for a voice the transcript doesn't have."""
+    data = read_json(folder / "transcript.json", MAX_TRANSCRIPT_BYTES)
+    known = sorted({s["voice"] for s in load_segments(folder) if voice_number(s.get("voice"))})
+    now = voice_names(folder)
+    for k, v in given.items():
+        n = int(k) if re.fullmatch(r"[0-9]{1,3}", str(k)) else None
+        if n not in known:
+            have = f"it has {', '.join(map(str, known))}" if known else "its voices are not labeled"
+            raise ValueError(f"no speaker {clean_text(k, 40)!r} in {ref_of(folder)} ({have})")
+        now[n] = clean_text(v, 200)
+    now = {n: name for n, name in sorted(now.items()) if name}
+    save_meta(folder, voices={str(n): name for n, name in now.items()})
+    write_private(folder / "transcript.md", markdown(folder, data))
+    return now
+
+
 # ------------------------------------------------------------------ transcripts
 def hms(t: float) -> str:
     t = int(t)
@@ -515,12 +558,15 @@ def merge_turns(segments: list[dict]) -> list[dict]:
         if not s.get("text"):
             continue
         last = out[-1] if out else None
-        if (last and last["speaker"] == s["speaker"] and s["start"] - last["end"] <= TURN_GAP
-                and s["end"] - last["start"] <= TURN_MAX):
+        voice = voice_number(s.get("voice"))
+        if (last and last["speaker"] == s["speaker"] and last.get("voice") == voice
+                and s["start"] - last["end"] <= TURN_GAP and s["end"] - last["start"] <= TURN_MAX):
             parts[-1].append(s["text"])
             last["end"] = max(last["end"], s["end"])
         else:
             out.append({"speaker": s["speaker"], "start": s["start"], "end": s["end"]})
+            if voice:
+                out[-1]["voice"] = voice
             parts.append([s["text"]])
     for t, p in zip(out, parts):
         t["text"] = " ".join(p)
@@ -528,14 +574,34 @@ def merge_turns(segments: list[dict]) -> list[dict]:
 
 
 def turns(folder: Path) -> list[dict]:
-    """Merged conversation turns with display names: [{speaker, name, start, end, text}].
+    """Merged conversation turns with display names: [{speaker, name, start, end, text}], plus
+    'voice' (a number) when the people on the 'them' track were told apart.
     Text is cleaned (see clean_text), so it is safe to print."""
-    nm = names(folder)
+    nm, voices = names(folder), voice_names(folder)
     out = []
     for t in merge_turns(load_segments(folder)):
-        out.append({"speaker": t["speaker"], "name": nm[t["speaker"]], "start": t["start"],
-                    "end": t["end"], "text": clean_text(t["text"])})
+        n = t.get("voice")
+        out.append({"speaker": t["speaker"], "name": voices.get(n, f"Speaker {n}") if n else nm[t["speaker"]],
+                    "start": t["start"], "end": t["end"], "text": clean_text(t["text"])})
+        if n:
+            out[-1]["voice"] = n
     return out
+
+
+def markdown(folder: Path, data: dict) -> str:
+    """The text of transcript.md, from what is in transcript.json."""
+    voices = voice_names(folder)
+    segments = [s for s in data.get("segments", []) if valid_segment(s)]
+    about = (f"_Whisper {clean_text(data.get('model'), 64)} on {clean_text(data.get('device'), 64)}. "
+             "Me = mic.flac, Them = them.flac.")
+    if any(voice_number(s.get("voice")) for s in segments):
+        about += " The people on them.flac were told apart by a speaker model, which makes mistakes."
+    out = [f"# Transcript: {clean_text(f'{folder.parent.name}/{folder.name}')}", "", about + "_", ""]
+    for t in merge_turns(segments):
+        n = t.get("voice")
+        who = voices.get(n, f"Speaker {n}") if n else t["speaker"]
+        out.append(f"[{hms(t['start'])}] {who}: {clean_text(t['text'])}")
+    return "\n".join(out) + "\n"
 
 
 # ------------------------------------------------------------------ state

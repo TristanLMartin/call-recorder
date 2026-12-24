@@ -5,6 +5,7 @@
   call-view acme                    latest call labeled "acme"
   call-view acme/2000-01-01_1200    one specific call
   call-view acme --with "Alex Example"   name the other person (saved for next time)
+  call-view acme --speaker 1=Alex --speaker 2=Sam   name the voices it told apart (saved)
   call-view --list                  all recordings
 """
 from __future__ import annotations
@@ -26,11 +27,14 @@ cs.add_homebrew_path()
 
 RESET, BOLD, DIM = "\033[0m", "\033[1m", "\033[2m"
 COLORS = {"Them": "\033[36m", "Me": "\033[32m"}  # cyan / green
+VOICE_COLORS = ("\033[36m", "\033[33m", "\033[35m", "\033[34m", "\033[31m")  # speaker 1, 2, 3...
 
 
 def bubble(turn: dict, width: int, color: bool) -> list[str]:
     """A rounded box: header line with name + time, wrapped text inside."""
     c = COLORS[turn["speaker"]] if color else ""
+    if color and turn.get("voice"):
+        c = VOICE_COLORS[(turn["voice"] - 1) % len(VOICE_COLORS)]
     b, r = (BOLD, RESET) if color else ("", "")
     inner = width - 4
     lines = textwrap.wrap(turn["text"][:20_000], inner) or [""]  # a sane limit per turn
@@ -62,7 +66,11 @@ def render(folder: Path, cols: int, color: bool) -> list[str]:
     title = f"{nm['Them']}" + (f" ({label})" if label and label != nm["Them"] else "")
     info = when_of(folder) + (f" · {int(dur // 60)}m{int(dur % 60):02d}s" if dur else "") + f" · {len(turns)} turns"
     out = [f"{b}{title}  ↔  {nm['Me']}{r}", f"{d}{info} · {cs.clean_text(folder)}{r}", ""]
-    if not meta.get("with") and label:
+    unnamed = sorted({t["voice"] for t in turns if t.get("voice")} - set(cs.voice_names(folder)))
+    if unnamed:
+        options = " ".join(f"--speaker {n}=NAME" for n in unnamed[:3])
+        out.insert(2, f"{d}(name the speakers: call view {cs.ref_of(folder)} {options}){r}")
+    elif not meta.get("with") and label and not any(t.get("voice") for t in turns):
         out.insert(2, f"{d}(add the other person's name: call view {cs.ref_of(folder)} --with \"Name\"){r}")
     width = max(30, min(72, int(cols * 0.62)))
     for t in turns:
@@ -96,6 +104,9 @@ def main() -> None:
     p = argparse.ArgumentParser(prog="call-view", description=__doc__.splitlines()[0])
     p.add_argument("recording", nargs="?", help="label (latest call), label/date_time, or folder; default: latest")
     p.add_argument("--with", dest="with_", metavar="NAME", help="the other person's name (saved to meta.json)")
+    p.add_argument("--speaker", action="append", default=[], metavar="N=NAME",
+                   help="name speaker N of the voices told apart on the call (saved; repeatable; "
+                        "an empty NAME removes it)")
     p.add_argument("--me", metavar="NAME", help="your name for this call (saved); set a default with "
                    "CALL_RECORDER_ME_NAME (see README.md)")
     p.add_argument("--list", action="store_true", help="list recordings")
@@ -121,6 +132,14 @@ def main() -> None:
         if args.me:
             changes["me"] = cs.clean_text(args.me, 200)
         cs.save_meta(folder, **changes)
+    if args.speaker:
+        given = dict(s.partition("=")[::2] for s in args.speaker)
+        if not all("=" in s for s in args.speaker):
+            sys.exit("call-view: --speaker needs a number and a name, like --speaker 1=Alex")
+        try:
+            cs.name_voices(folder, {k.strip(): v for k, v in given.items()})
+        except (OSError, ValueError) as e:
+            sys.exit(f"call-view: {e}")
     if not (folder / "transcript.json").exists():
         msg = "it is being transcribed now" if folder in cs.transcribing() else f"run: call transcribe {cs.ref_of(folder)}"
         sys.exit(f"call-view: {cs.ref_of(folder)} has no transcript yet ({msg})")

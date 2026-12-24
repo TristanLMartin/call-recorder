@@ -1,3 +1,4 @@
 # Runtime dependencies (installed into .venv by install.sh). Python 3.11 or newer.
 faster-whisper>=1.2.1,<2
+sherpa-onnx>=2.0.4,<3
 mcp>=2.3,<3

@@ -25,6 +25,7 @@ os.environ.update(HF_HUB_DISABLE_TELEMETRY="1", ORT_DISABLE_TELEMETRY="1", HF_HU
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import callstore as cs  # noqa: E402
+import voices  # noqa: E402
 
 TRACKS = (("mic", "Me"), ("them", "Them"))
 
@@ -445,7 +446,21 @@ def main() -> None:
     p.add_argument("--reuse", action="store_true",
                    help="rebuild transcript.md/json from the Whisper output already in transcript.json "
                         "(no re-transcription; picks up changes to merging/echo rules)")
+    p.add_argument("--voices", type=int, metavar="N",
+                   help="how many people are on the 'them' track, if you know (default: work it out)")
+    p.add_argument("--no-voices", action="store_true",
+                   help="don't tell the people on the 'them' track apart (default: CALL_RECORDER_VOICES)")
+    p.add_argument("--relabel", action="store_true",
+                   help="like --reuse, but tell the voices apart again (for example with another "
+                        "CALL_RECORDER_VOICE_MODEL)")
     args = p.parse_args()
+    if args.voices is not None and not 1 <= args.voices <= cs.MAX_VOICES:
+        sys.exit(f"transcribe-call: --voices must be between 1 and {cs.MAX_VOICES}")
+    if args.no_voices and (args.relabel or args.voices):
+        sys.exit("transcribe-call: --no-voices cannot be combined with --relabel or --voices")
+    if args.reuse and args.voices:
+        sys.exit("transcribe-call: use --relabel instead of --reuse to tell the voices apart again")
+    args.reuse = args.reuse or args.relabel
 
     folder = args.folder.expanduser().resolve()
     if not folder.is_dir():
@@ -465,6 +480,7 @@ def main() -> None:
     if args.device not in ("auto", "cuda", "cpu"):
         sys.exit(f"transcribe-call: device must be auto, cuda or cpu (got {args.device!r})")
     lock = lock_folder(folder)  # noqa: F841 (held until the process exits)
+    found = previous_voices(folder)
     if args.reuse:
         try:
             old = cs.read_json(folder / "transcript.json", cs.MAX_TRANSCRIPT_BYTES)
@@ -495,26 +511,50 @@ def main() -> None:
                 raw[name] = transcribe_track(model, path, speaker, language, args.prompt)
 
     raw = normalize_tracks(raw)
-    me = drop_unlikely([dict(s) for s in raw.get("mic", [])])
-    them = drop_unlikely([dict(s) for s in raw.get("them", [])])
-    pairs = 0 if args.keep_echo else find_echo(me, them)
-    me_kept, them_kept = apply_echo(me), apply_echo(them)
-    removed = [s for s in me + them if s.get("dropped_as_echo") or s.get("echo_stripped")]
-    if removed:
-        log(f"Echo/bleed: dropped {sum(1 for s in removed if s.get('dropped_as_echo'))} segment(s), "
-            f"trimmed {sum(1 for s in removed if s.get('echo_stripped'))} ({pairs} duplicate pair(s))")
+    about = {"model": model_name, "device": device, "compute_type": compute, "language": language or "auto"}
+    keep_previous(folder)
+    wanted = args.relabel or args.voices or (
+        not args.reuse and not args.no_voices and cs.setting("CALL_RECORDER_VOICES").strip() not in ("", "0"))
+    audio = folder / "them.flac"
+    if not wanted:
+        # A rebuild keeps the labels it has; a new transcription without labels drops them.
+        write_transcript(folder, about, raw, args.keep_echo, found if args.reuse and not args.no_voices else None)
+        return
+    if not raw.get("them") or not cs.is_audio_file(audio):
+        if args.relabel:
+            sys.exit(f"transcribe-call: no speech on them.flac to label in {folder}")
+        write_transcript(folder, about, raw, args.keep_echo, None)
+        return
+    if not args.relabel:  # save the transcript first: labeling takes a while and can fail
+        write_transcript(folder, about, raw, args.keep_echo, None)
+    log("Telling the voices on them.flac apart...")
+    t0 = time.time()
+    try:
+        found = voices.find_voices(load_audio(audio), args.voices, found["turns"] if found else [])
+    except Exception as e:
+        why = str(e) if isinstance(e, voices.VoiceError) else f"{type(e).__name__}: {e}"
+        if args.relabel:
+            sys.exit(f"transcribe-call: could not tell the voices apart: {why}")
+        log(f"warning: could not tell the voices apart, so they are all 'Them': {why}")
+        return
+    people = {number for *_, number in found["turns"]}
+    log(f"  {len(people) or 'no'} voice(s) in {time.time() - t0:.0f}s ({found['model']})")
+    write_transcript(folder, about, raw, args.keep_echo, found)
+    if len(people) > 1:
+        ref = cs.ref_of(folder)
+        log(f"To name them: call view {ref} --speaker 1=NAME --speaker 2=NAME\n"
+            f"Wrong number of people? call transcribe --relabel --voices N {ref}")
 
-    me_split, them_split = split_by_gaps(me_kept), split_by_gaps(them_kept)
-    me_split, them_split = (split_at_interjections(me_split, them_split),
-                            split_at_interjections(them_split, me_split))
-    merged = sorted(me_split + them_split,
-                    key=lambda s: (s["start"], s["speaker"] != "Them"))
-    turns = build_turns(merged)
 
-    ref = cs.clean_text(f"{folder.parent.name}/{folder.name}")
-    md = [f"# Transcript: {ref}", "",
-          f"_Whisper {model_name} on {device}. Me = mic.flac, Them = them.flac._", ""]
-    md += [f"[{hms(t['start'])}] {t['speaker']}: {t['text']}" for t in turns]
+def previous_voices(folder: Path) -> dict | None:
+    """The voices found the last time, from transcript.json."""
+    try:
+        return voices.clean_voices(cs.read_json(folder / "transcript.json", cs.MAX_TRANSCRIPT_BYTES).get("voices"))
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def keep_previous(folder: Path) -> None:
     old_json = folder / "transcript.json"
     if cs.is_audio_file(old_json):  # a regular file (not a link): keep a copy of it
         try:
@@ -526,22 +566,40 @@ def main() -> None:
                     log("warning: the previous transcript.json is too large to keep a copy of")
         except OSError as e:
             log(f"warning: could not keep the previous transcript ({e.strerror})")
-    cs.write_private(folder / "transcript.md", "\n".join(md) + "\n")
 
+
+def write_transcript(folder: Path, about: dict, raw: dict, keep_echo: bool, found: dict | None) -> None:
+    """Merge the two tracks and write transcript.md and transcript.json."""
+    me = drop_unlikely([dict(s) for s in raw.get("mic", [])])
+    them = drop_unlikely([dict(s) for s in raw.get("them", [])])
+    pairs = 0 if keep_echo else find_echo(me, them)
+    me_kept, them_kept = apply_echo(me), apply_echo(them)
+    removed = [s for s in me + them if s.get("dropped_as_echo") or s.get("echo_stripped")]
+    if removed:
+        log(f"Echo/bleed: dropped {sum(1 for s in removed if s.get('dropped_as_echo'))} segment(s), "
+            f"trimmed {sum(1 for s in removed if s.get('echo_stripped'))} ({pairs} duplicate pair(s))")
+
+    me_split, them_split = split_by_gaps(me_kept), split_by_gaps(them_kept)
+    if found:
+        them_split = voices.label_words(them_split, found["turns"])
+    me_split, them_split = (split_at_interjections(me_split, them_split),
+                            split_at_interjections(them_split, me_split))
+    merged = sorted(me_split + them_split,
+                    key=lambda s: (s["start"], s["speaker"] != "Them"))
     data = {
-        "recording": ref,
-        "model": model_name,
-        "device": device,
-        "compute_type": compute,
-        "language": language or "auto",
+        "recording": cs.clean_text(f"{folder.parent.name}/{folder.name}"),
+        **about,
         "segments": merged,  # kept segments merged by start time (what transcript.md is built from)
         "tracks": raw,  # Whisper segments per track (cleaned, before echo removal and merging)
         "echo_removed": [
             {k: v for k, v in s.items() if k != "words"} for s in removed
         ],
     }
+    if found:
+        data["voices"] = found  # who speaks when on them.flac: [start, end, number]
+    cs.write_private(folder / "transcript.md", cs.markdown(folder, data))
     cs.write_private(folder / "transcript.json", json.dumps(data, indent=2, ensure_ascii=False) + "\n")
-    log(f"Wrote {cs.clean_text(folder / 'transcript.md')} and transcript.json ({len(turns)} lines)")
+    log(f"Wrote {cs.clean_text(folder / 'transcript.md')} and transcript.json ({len(build_turns(merged))} lines)")
 
 
 if __name__ == "__main__":

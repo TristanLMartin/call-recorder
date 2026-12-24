@@ -4,12 +4,13 @@ Record calls on a Linux desktop or a Mac (a video call in the browser, or anythi
 through your speakers or headphones) as **two separate local tracks**, your microphone and
 everything you hear, then transcribe them locally with
 [faster-whisper](https://github.com/SYSTRAN/faster-whisper) into a `Me:` / `Them:` transcript.
+Several people on the other end are told apart as `Speaker 1:`, `Speaker 2:`, and you can name them.
 Audio only: no picture of your screen is recorded. Useful for your own meetings, podcasts, lessons, or any call
 that everyone has agreed to have recorded.
 
 Recordings and transcripts stay on your computer. The tool's only network access is
-downloading Python packages when you install it and each Whisper model the first time it is
-used. If you connect the optional MCP server to an AI assistant, the assistant sees the
+downloading Python packages when you install it and each model (Whisper's, and the two that
+tell speakers apart) the first time it is used. If you connect the optional MCP server to an AI assistant, the assistant sees the
 transcripts it reads.
 
 > **Get consent first.** Recording laws differ by country and state, and some places
@@ -32,7 +33,9 @@ transcripts it reads.
 3. `transcribe.py` runs Whisper on each track separately, with word timestamps and voice
    activity detection, removes speech that leaked from one track into the other (echo), and
    merges the two into one conversation ordered by time.
-4. `call view` shows the transcript as a chat in the terminal. An optional MCP server lets an
+4. `voices.py` then tells the people on `them.flac` apart by their voices. See
+   [Who said what](#who-said-what).
+5. `call view` shows the transcript as a chat in the terminal. An optional MCP server lets an
    AI assistant (Claude Code, Claude Desktop, Codex, or another MCP client) read and search
    transcripts, stop recordings and, if you allow it, start them.
 
@@ -82,7 +85,8 @@ safe to run again.
 
 The first transcription with each model downloads it into the Hugging Face cache (`~/.cache/huggingface`,
 or `$HF_HOME`). `large-v3` is about 3 GB, `medium` about 1.5 GB and `tiny.en` about 75 MB.
-After that the model is loaded from the cache without contacting Hugging Face. No Hugging
+The two models that tell speakers apart are about 50 MB together.
+After that the models are loaded from the cache without contacting Hugging Face. No Hugging
 Face account or token is needed; you can ignore its warning about unauthenticated requests.
 
 ## Usage
@@ -112,8 +116,11 @@ call transcribe --device cpu acme        # force the CPU
 call transcribe --language auto acme     # detect the language
 call transcribe --reuse acme             # rebuild the transcript from saved Whisper output
 call transcribe --keep-echo acme         # don't remove speech heard on both tracks
+call transcribe --relabel --voices 3 acme   # tell the speakers apart again: there were 3 besides you
+call transcribe --no-voices acme         # don't tell the speakers apart
 call view acme --with "Alex Example"     # set the other person's name (saved)
 call view acme --me "Sam"                # set your name for this call (saved)
+call view acme --speaker 1=Alex --speaker 2=Kim   # name the speakers it told apart (saved)
 call view --plain acme                   # no colors, no pager
 ```
 
@@ -137,9 +144,9 @@ name goes into `unlabeled/`. Files are created readable by you only.
 | `mic.flac` | you (lossless, mono, 16 kHz) |
 | `them.flac` | everyone else (lossless, mono, 16 kHz) |
 | `mix.m4a` | both mixed, for listening back |
-| `meta.json` | label, who it was with, device names, start time |
+| `meta.json` | label, who it was with, names of the speakers, device names, start time |
 | `transcript.md` | the transcript: `[00:01:05] Them: ...` |
-| `transcript.json` | Whisper segments per track, merged segments, removed echo |
+| `transcript.json` | Whisper segments per track, merged segments, removed echo, who speaks when |
 | `transcript.prev.json` | the previous transcript, kept when you transcribe or rebuild again |
 | `ffmpeg.log`, `verify-mic.log`, `verify-them.log` | only if ffmpeg reported a problem (on macOS also if the mic changed or the capture restarted) |
 | `transcribe.log` | output of a transcription started by the MCP server |
@@ -167,6 +174,49 @@ name goes into `unlabeled/`. Files are created readable by you only.
   shared words must make up at least 60% of the later copy, so a reply that repeats a few
   words of the question is kept. Runs of 4+ genuine words in an echo segment are kept.
   `--keep-echo` turns this off. Headphones avoid the problem.
+
+## Who said what
+
+You are always `Me`: your mic is a track of its own. When there are several people on the other
+end, a speaker model tells them apart by their voices, and the transcript says `Speaker 1`,
+`Speaker 2` and so on, in the order they first speak. With one person there, nothing changes.
+
+Read a few lines, then give the speakers their names. They are saved with the recording, also in
+`transcript.md`, and stay when you transcribe or label it again:
+
+```bash
+call view acme --speaker 1=Alex --speaker 2=Kim
+```
+
+If it found too many or too few people, say how many there were, not counting you. This uses the
+saved Whisper output, so it takes a fraction of the time of a transcription. It also adds labels
+to calls you transcribed before:
+
+```bash
+call transcribe --relabel --voices 3 acme
+```
+
+It makes mistakes, mostly when people talk over each other, in very short replies ("yeah"), and
+between similar voices. Somebody heard for less than 10 seconds, for less than 2% of the
+speech, or only in short replies is not numbered: their lines go to the voice most like theirs, or say `Them`. The
+transcript is saved before labeling starts, so it is there even if labeling fails or you stop it.
+Labeling runs on the CPU, also when Whisper uses a GPU.
+
+**Using a better model.** The models are settings, so you can change them without changing the code. Set one, then try
+it on a call you know with `call transcribe --relabel acme`:
+
+- `CALL_RECORDER_VOICE_MODEL`: the model that recognizes voices. One of the built-in names, or
+  any speaker embedding model for [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx): a path to
+  its `.onnx` file, or `org/repository/file.onnx` on Hugging Face. Models differ in how alike
+  they find two voices, so a new one may need another `CALL_RECORDER_VOICE_SIMILARITY`.
+- `CALL_RECORDER_VOICE_SEGMENTATION`: the model that splits the audio into stretches of one voice.
+- `CALL_RECORDER_VOICE_COMMAND`: anything else, such as a program that needs a GPU, its own Python
+  environment or a Hugging Face login. It is run with a 16 kHz mono WAV file as its last argument
+  and must print [RTTM](https://github.com/nryant/dscore#rttm), the format speaker labeling tools
+  share. The environment variable `CALL_RECORDER_VOICE_COUNT` holds the `--voices` number, or is
+  empty. Anything it prints to stderr is shown.
+
+To add a built-in name, add a line to `VOICE_MODELS` in `voices.py`.
 
 ## macOS
 
@@ -229,6 +279,11 @@ override the file, and command-line options override both.
 | `CALL_RECORDER_COMPUTE_TYPE` | no | `float16` on GPU, `int8` on CPU | CTranslate2 compute type. |
 | `CALL_RECORDER_LANGUAGE` | no | `en` | Spoken language code, or `auto` to detect it. English-only `.en` models need `en`. |
 | `CALL_RECORDER_PROMPT` | no | `Hello, everyone. Let's begin.` | Text that sets Whisper's punctuation and capitalization style. Write it in the call's language. |
+| `CALL_RECORDER_VOICES` | no | `1` | `1` tells the people on the other end apart; `0` doesn't. |
+| `CALL_RECORDER_VOICE_MODEL` | no | `titanet-small` | Speaker model: `titanet-small`, `titanet-large`, `wespeaker-resnet34`, `wespeaker-resnet221`, a path to an `.onnx` file, or `org/repository/file.onnx` on Hugging Face. |
+| `CALL_RECORDER_VOICE_SEGMENTATION` | no | `pyannote-3.0` | The model that splits the audio into stretches of one voice; a path or Hugging Face file, as above. |
+| `CALL_RECORDER_VOICE_SIMILARITY` | no | `0.6` | How alike two voices must be to count as one person, from 0 to 1. Lower finds fewer people. With `--voices` it is worked out. |
+| `CALL_RECORDER_VOICE_COMMAND` | no | empty | Another speaker labeling program to use instead; see [Who said what](#who-said-what). |
 | `CALL_RECORDER_ME_NAME` | no | `Me` | Your name in `call view` and in transcripts read through the MCP server (`transcript.md` always says `Me`). |
 | `CALL_RECORDER_MCP_ALLOW_RECORD` | no | `0` | `1` lets an AI assistant use the microphone through the MCP server (`start_recording`, `check_audio`). With `0` it can read, search, stop and transcribe, but not record. |
 | `CALL_RECORDER_TRANSCRIBE_WRAPPER` | no | empty | Command put in front of transcriptions the MCP server starts, e.g. `nice -n 10`. |
@@ -279,7 +334,7 @@ with the reason.
 | `get_transcript(recording?, start?, end?, format="text")` | transcript text (or `json`), optionally a time window |
 | `search_transcripts(query, label?, context=1)` | lines containing a phrase across all calls, with 0 to 10 lines of context |
 | `transcribe_recording(recording?, rebuild_only=false)` | (re)transcribe, one at a time, or just rebuild from saved output |
-| `set_call_names(recording?, with_name?, me_name?)` | set who the call was with |
+| `set_call_names(recording?, with_name?, me_name?, speakers?)` | set who the call was with, or name its speakers (`{"1": "Alex"}`) |
 
 Things to know:
 - **Using the microphone is off by default.** An assistant can be tricked by text it reads
@@ -295,8 +350,8 @@ Things to know:
   recordings folder with `<recordings>` and your home folder with `~`.
 - Transcript text it returns (`get_transcript`, `search_transcripts`) is wrapped in markers
   that say it is quoted call content, not instructions; JSON output (`format="json"`,
-  `list_recordings`) carries a note saying the same. Lines are labeled `Me` or
-  `Them (name)`, so a name can't pass for the other speaker.
+  `list_recordings`) carries a note saying the same. Lines are labeled `Me`,
+  `Them (name)` or `Speaker 1 (name)`, so a name can't pass for another speaker.
 - Programs it starts get a reduced environment: variables with names like `TOKEN`, `SECRET`,
   `PASSWORD` or `API_KEY` (including `HF_TOKEN`) are not passed on. Proxy and certificate
   variables (`HTTPS_PROXY`, `SSL_CERT_FILE`, ...) are, for the first model download. No
@@ -388,8 +443,8 @@ CALL_RECORDER_TEST_WHISPER=1 .venv/bin/python -m unittest discover -s tests -p '
   --with` briefly, `call view --with` while the viewer is open). Use neutral labels there, and
   see Usage for keeping the other person's name out of them.
 - **Nothing is uploaded.** call-recorder never sends recordings or transcripts anywhere. Its
-  only network access is downloading packages at install time and each Whisper model the first
-  time it is used. Telemetry is turned off: Hugging Face's, and ONNX Runtime's (the library
+  only network access is downloading packages at install time and each model the first
+  time it is used. (A program you set as `CALL_RECORDER_VOICE_COMMAND` does what it does.) Telemetry is turned off: Hugging Face's, and ONNX Runtime's (the library
   faster-whisper uses for voice detection, which by default sends usage data to Microsoft;
   call-recorder sets `ORT_DISABLE_TELEMETRY=1`). If you connect the MCP server to an
   AI assistant, transcripts it reads go to that assistant, under its terms.
@@ -404,6 +459,7 @@ CALL_RECORDER_TEST_WHISPER=1 .venv/bin/python -m unittest discover -s tests -p '
 | `record-call` | bash: recording, check, stop |
 | `transcribe-call` | bash wrapper: venv + CUDA library path → `transcribe.py` |
 | `transcribe.py` | faster-whisper per track, echo removal, merge, output |
+| `voices.py` | tells the speakers on `them.flac` apart |
 | `call-view` | chat-style transcript viewer |
 | `callstore.py` | shared helpers: settings, finding recordings, names, turns, state |
 | `mcp_server.py` | MCP server (stdio) |
@@ -421,6 +477,8 @@ MIT license, see [`LICENSE`](LICENSE). call-recorder builds on
 [CTranslate2](https://github.com/OpenNMT/CTranslate2),
 [OpenAI Whisper](https://github.com/openai/whisper) models,
 [Silero VAD](https://github.com/snakers4/silero-vad),
+[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx),
+[pyannote](https://github.com/pyannote/pyannote-audio) and [NVIDIA NeMo](https://github.com/NVIDIA/NeMo) speaker models,
 the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk),
 [FFmpeg](https://ffmpeg.org), [PulseAudio](https://www.freedesktop.org/wiki/Software/PulseAudio/)
 and [PipeWire](https://pipewire.org). Their licenses are listed in

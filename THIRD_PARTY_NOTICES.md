@@ -2,8 +2,8 @@
 
 call-recorder's own code is under the MIT license (see `LICENSE`). It does not include or
 redistribute any third-party code or model files. `install.sh` downloads the Python packages
-below (and their dependencies) from PyPI, and faster-whisper downloads Whisper models from
-Hugging Face on first use. Each keeps its own license.
+below (and their dependencies) from PyPI, and the Whisper models and the models that
+tell speakers apart are downloaded from Hugging Face on first use. Each keeps its own license.
 
 | Project | Used for | License |
 | --- | --- | --- |
@@ -11,6 +11,9 @@ Hugging Face on first use. Each keeps its own license.
 | [CTranslate2](https://github.com/OpenNMT/CTranslate2) | runs the Whisper models (CPU and CUDA) | MIT; its Linux wheels include the GNU OpenMP runtime `libgomp` (GPL-3.0 with the GCC Runtime Library Exception) and statically link Intel oneMKL (Intel Simplified Software License, proprietary) and oneDNN (Apache-2.0) |
 | [OpenAI Whisper](https://github.com/openai/whisper) models, converted for CTranslate2 ([Systran on Hugging Face](https://huggingface.co/Systran)) | the speech recognition models | MIT |
 | [Silero VAD](https://github.com/snakers4/silero-vad) (bundled in faster-whisper) | finding speech in the audio | MIT |
+| [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) | tells speakers apart; bundles ONNX Runtime (MIT) | Apache-2.0 |
+| [pyannote segmentation 3.0](https://huggingface.co/pyannote/segmentation-3.0), converted for sherpa-onnx ([csukuangfj on Hugging Face](https://huggingface.co/csukuangfj)) | the model that splits audio into stretches of one voice | MIT |
+| [NVIDIA NeMo TitaNet](https://huggingface.co/nvidia/speakerverification_en_titanet_large) and [WeSpeaker](https://github.com/wenet-e2e/wespeaker) voice models, converted for sherpa-onnx (same source) | recognizing voices | CC-BY-4.0 (WeSpeaker ResNet221: Apache-2.0) |
 | [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk) | the MCP server | MIT |
 | [Hugging Face Hub client](https://github.com/huggingface/huggingface_hub) | model download | Apache-2.0 |
 | [ONNX Runtime](https://github.com/microsoft/onnxruntime) | runs the VAD model (its usage telemetry is turned off with `ORT_DISABLE_TELEMETRY=1`) | MIT |
