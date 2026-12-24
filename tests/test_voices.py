@@ -168,6 +168,21 @@ class TranscriptTest(IsolatedTest):
         for bad in (["--no-voices", "--relabel"], ["--reuse", "--voices", "2"], ["--voices", "0"]):
             self.assertNotEqual(self.run_tool("transcribe.py", *bad, "--", str(folder)).returncode, 0, bad)
 
+    def test_labels_survive_a_transcription_whose_labeling_fails(self):
+        folder = self.labeled()
+        os.environ["CALL_RECORDER_VOICE_COMMAND"] = "/no/such/program"
+        code = """if True:
+            import json, sys, transcribe as tr
+            raw = json.load(open(sys.argv[-1] + "/transcript.json"))["tracks"]
+            tr.load_model = lambda *a, **k: (None, "fake", "cpu", "int8")
+            tr.load_audio = lambda path: []
+            tr.transcribe_track = lambda model, path, *a: raw[path.stem]
+            tr.main()"""
+        r = subprocess.run([sys.executable, "-c", code, str(folder)], capture_output=True, text=True, cwd=ROOT)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("could not tell the voices apart", r.stderr)
+        self.assertIn("] Speaker 2: And this", (folder / "transcript.md").read_text())
+
     def test_relabel_failure_keeps_the_transcript(self):
         folder = self.labeled()
         before = (folder / "transcript.json").read_text()

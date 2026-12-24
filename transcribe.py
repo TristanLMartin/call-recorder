@@ -526,7 +526,7 @@ def main() -> None:
         write_transcript(folder, about, raw, args.keep_echo, None)
         return
     if not args.relabel:  # save the transcript first: labeling takes a while and can fail
-        write_transcript(folder, about, raw, args.keep_echo, None)
+        write_transcript(folder, about, raw, args.keep_echo, found)
     log("Telling the voices on them.flac apart...")
     t0 = time.time()
     try:
@@ -535,7 +535,7 @@ def main() -> None:
         why = str(e) if isinstance(e, voices.VoiceError) else f"{type(e).__name__}: {e}"
         if args.relabel:
             sys.exit(f"transcribe-call: could not tell the voices apart: {why}")
-        log(f"warning: could not tell the voices apart, so they are all 'Them': {why}")
+        log(f"warning: could not tell the voices apart, so {'the labels are from the last time' if found else 'they are all Them'}: {why}")
         return
     people = {number for *_, number in found["turns"]}
     log(f"  {len(people) or 'no'} voice(s) in {time.time() - t0:.0f}s ({found['model']})")
