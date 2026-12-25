@@ -8,7 +8,7 @@ import time
 import unittest
 from pathlib import Path
 
-from helpers import ROOT, IsolatedTest, make_fake_tools
+from helpers import MACOS, ROOT, THEM_DEVICE, IsolatedTest, command_line, make_fake_tools, process_state
 
 
 class CliTest(IsolatedTest):
@@ -30,7 +30,7 @@ class CliTest(IsolatedTest):
         if ffpid.exists():  # only our own test's fake ffmpeg (checked by its command line)
             try:
                 pid = int(ffpid.read_text().split()[0])
-                cmd = Path(f"/proc/{pid}/cmdline").read_bytes()
+                cmd = command_line(pid)
                 if b"record-call (mic)" in cmd and str(self.tmp).encode() in cmd:
                     os.kill(pid, signal.SIGKILL)
             except (OSError, ValueError):
@@ -91,7 +91,7 @@ class CliTest(IsolatedTest):
     def test_check(self):
         out = self.run_tool(ROOT / "record-call", "--check").stdout
         self.assertIn("mic   peak   -20.0 dB   OK", out)
-        self.assertIn("test_out.monitor", out)
+        self.assertIn(THEM_DEVICE, out)
 
     def test_unknown_source(self):
         r = self.run_tool(ROOT / "record-call", "--check", "--mic", "nope", check=False)
@@ -137,7 +137,7 @@ class CliTest(IsolatedTest):
         rec = self.start(ROOT / "call", "record", "--no-transcribe", "--with", "Alex Example", "acme")
         self.assertTrue(self.wait_for(self.recording_started), "recording did not start")
         pid = int((self.rundir / "recorder.pid").read_text().split()[0])
-        self.assertNotIn(b"Alex", Path(f"/proc/{pid}/cmdline").read_bytes())
+        self.assertNotIn(b"Alex", command_line(pid))
         self.run_tool(ROOT / "call", "stop")
         rec.communicate(timeout=30)
         meta = json.loads(next(self.calls.glob("acme/*/meta.json")).read_text())
@@ -188,8 +188,7 @@ class CliTest(IsolatedTest):
         self.assertTrue(self.wait_for(self.recording_started), "recording did not start")
         rec.send_signal(signal.SIGTSTP)  # what Ctrl+Z sends
         time.sleep(0.5)
-        state = Path(f"/proc/{rec.pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
-        self.assertNotEqual(state, "T", "the recorder was suspended")
+        self.assertNotEqual(process_state(rec.pid), "T", "the recorder was suspended")
         self.assertIn("Stopped.", self.run_tool(ROOT / "call", "stop").stdout)
         rec.communicate(timeout=30)
         self.assertEqual(rec.returncode, 0)
@@ -238,8 +237,45 @@ class CliTest(IsolatedTest):
                 os.kill(ffpid, 0)
             except ProcessLookupError:
                 return True
-            return open(f"/proc/{ffpid}/stat").read().split(")")[-1].split()[0] == "Z"
+            return process_state(ffpid) in ("Z", "")
         self.assertTrue(self.wait_for(gone), "ffmpeg kept recording after its recorder died")
+
+    @unittest.skipUnless(MACOS, "macOS only")
+    def test_missing_permission_is_an_error_and_leaves_nothing(self):
+        os.environ["CALL_RECORDER_TEST_CAPTURE"] = "denied"
+        for args in (("--", "acme"), ("--check",)):
+            r = self.run_tool(ROOT / "record-call", *args, check=False)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("has not given permission", r.stderr)
+            self.assertNotIn("RECORDING", r.stdout)
+        self.assertEqual(list(self.calls.glob("*")), [])
+        self.assertFalse((self.rundir / "recorder.pid").exists())
+
+    @unittest.skipUnless(MACOS, "macOS only")
+    def test_not_reported_as_recording_before_audio_arrives(self):
+        os.environ["CALL_RECORDER_TEST_CAPTURE"] = "never-ready"
+        rec = self.start(ROOT / "record-call", "--", "acme")
+        self.assertTrue(self.wait_for(self.recording_started), "ffmpeg did not start")
+        self.assertFalse((self.rundir / "recorder.started").exists())
+        self.run_tool(ROOT / "call", "stop")
+        stdout, stderr = rec.communicate(timeout=30)
+        self.assertNotEqual(rec.returncode, 0)
+        self.assertNotIn("RECORDING", stdout)
+        self.assertIn("nothing recorded", stderr)
+        self.assertEqual(list(self.calls.glob("*")), [])
+
+    @unittest.skipUnless(MACOS, "macOS only")
+    def test_them_source_is_refused_on_macos(self):
+        r = self.run_tool(ROOT / "record-call", "--check", "--them", "x", check=False)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("can't be used on macOS", r.stderr)
+
+    @unittest.skipUnless(MACOS, "macOS only")
+    def test_scripts_run_with_the_bash_and_path_of_macos(self):
+        env = {**os.environ, "PATH": "/usr/bin:/bin:/usr/sbin:/sbin"}
+        for args in ((), ("list",), ("record", "--help")):
+            r = subprocess.run(["/bin/bash", str(ROOT / "call"), *args], capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual((r.returncode, r.stderr), (0, ""), args)
 
     def test_stop_does_not_kill_other_processes(self):
         victims = [subprocess.Popen(["sleep", "30"]),

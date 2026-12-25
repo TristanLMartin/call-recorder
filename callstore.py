@@ -5,18 +5,21 @@ Layout: $CALL_RECORDER_DIR/<label>/<YYYY-MM-DD_HHMM>/{mic.flac, them.flac, mix.m
 """
 from __future__ import annotations
 
+import ctypes
 import datetime
 import json
 import os
 import re
 import secrets
 import stat
+import struct
 import subprocess
 import sys
 import unicodedata
 from pathlib import Path
 
 TOOL_DIR = Path(__file__).resolve().parent
+MACOS = sys.platform == "darwin"
 GENERIC_LABELS = {"unlabeled", "call", "calls", "test", "tests"}
 
 # Turn building (also used by transcribe.py): join consecutive segments of the same speaker
@@ -45,6 +48,11 @@ DEFAULTS = {
     "CALL_RECORDER_COMPUTE_TYPE": "",
     "CALL_RECORDER_LANGUAGE": "en",
     "CALL_RECORDER_PROMPT": "Hello, everyone. Let's begin.",
+    "CALL_RECORDER_VOICES": "1",
+    "CALL_RECORDER_VOICE_MODEL": "",
+    "CALL_RECORDER_VOICE_SEGMENTATION": "",
+    "CALL_RECORDER_VOICE_SIMILARITY": "",
+    "CALL_RECORDER_VOICE_COMMAND": "",
     "CALL_RECORDER_ME_NAME": "Me",
     "CALL_RECORDER_MCP_ALLOW_RECORD": "0",
     "CALL_RECORDER_TRANSCRIBE_WRAPPER": "",
@@ -153,9 +161,23 @@ def calls_dir() -> Path:
     return p
 
 
+def mac_temp_dir() -> str:
+    """macOS: the private temporary folder of this user (/var/folders/.../T)."""
+    return os.confstr(65537) or ""  # _CS_DARWIN_USER_TEMP_DIR
+
+
+def add_homebrew_path() -> None:
+    """macOS: apps start programs without Homebrew's folders on PATH; put them there."""
+    path = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p]
+    if MACOS:
+        path = [p for p in ("/opt/homebrew/bin", "/usr/local/bin") if p not in path and os.path.isdir(p)] + path
+        os.environ["PATH"] = os.pathsep.join(path)
+
+
 def runtime_dir() -> Path:
     """Private per-user folder for the pid/state files: $XDG_RUNTIME_DIR/call-recorder, else
-    /run/user/<uid>/call-recorder, else $TMPDIR/call-recorder-<uid>. Every program of this tool
+    /run/user/<uid>/call-recorder, else $TMPDIR/call-recorder-<uid> (on macOS, the user's own
+    temporary folder whatever TMPDIR says, because apps and terminals can set it differently). Every program of this tool
     (terminal or MCP server) picks the same one. Created with mode 700; refused if someone
     else owns it."""
     base = os.environ.get("XDG_RUNTIME_DIR", "")
@@ -170,7 +192,7 @@ def runtime_dir() -> Path:
     if base:
         d = Path(base) / "call-recorder"
     else:
-        tmp = os.environ.get("TMPDIR", "")
+        tmp = mac_temp_dir() if MACOS else os.environ.get("TMPDIR", "")
         d = Path(tmp if os.path.isabs(tmp) else "/tmp") / f"call-recorder-{os.getuid()}"
     try:
         d.mkdir(mode=0o700, parents=False, exist_ok=True)
@@ -446,6 +468,44 @@ def names(folder: Path) -> dict[str, str]:
     return {"Me": me or "Me", "Them": them}
 
 
+MAX_VOICES = 100
+
+
+def voice_number(x) -> int | None:
+    """x if it is a valid number of a voice on the 'them' track, else None."""
+    return x if isinstance(x, int) and not isinstance(x, bool) and 1 <= x <= MAX_VOICES else None
+
+
+def voice_names(folder: Path) -> dict[int, str]:
+    """The names given to numbered voices: {1: 'Alex', ...}. Voices without a name are left out."""
+    saved = load_meta(folder).get("voices")
+    out = {}
+    for k, v in saved.items() if isinstance(saved, dict) else ():
+        n = voice_number(int(k)) if isinstance(k, str) and re.fullmatch(r"[0-9]{1,3}", k) else None
+        name = clean_text(v, 200) if isinstance(v, str) else ""
+        if n and name:
+            out[n] = name
+    return out
+
+
+def name_voices(folder: Path, given: dict[str, str]) -> dict[int, str]:
+    """Save names for numbered voices ({'1': 'Alex'}; an empty name removes one) and put them in
+    transcript.md. Raises ValueError for a voice the transcript doesn't have."""
+    data = read_json(folder / "transcript.json", MAX_TRANSCRIPT_BYTES)
+    known = sorted({s["voice"] for s in load_segments(folder) if voice_number(s.get("voice"))})
+    now = voice_names(folder)
+    for k, v in given.items():
+        n = int(k) if re.fullmatch(r"[0-9]{1,3}", str(k)) else None
+        if n not in known:
+            have = f"it has {', '.join(map(str, known))}" if known else "its voices are not labeled"
+            raise ValueError(f"no speaker {clean_text(k, 40)!r} in {ref_of(folder)} ({have})")
+        now[n] = clean_text(v, 200)
+    now = {n: name for n, name in sorted(now.items()) if name}
+    save_meta(folder, voices={str(n): name for n, name in now.items()})
+    write_private(folder / "transcript.md", markdown(folder, data))
+    return now
+
+
 # ------------------------------------------------------------------ transcripts
 def hms(t: float) -> str:
     t = int(t)
@@ -498,12 +558,15 @@ def merge_turns(segments: list[dict]) -> list[dict]:
         if not s.get("text"):
             continue
         last = out[-1] if out else None
-        if (last and last["speaker"] == s["speaker"] and s["start"] - last["end"] <= TURN_GAP
-                and s["end"] - last["start"] <= TURN_MAX):
+        voice = voice_number(s.get("voice"))
+        if (last and last["speaker"] == s["speaker"] and last.get("voice") == voice
+                and s["start"] - last["end"] <= TURN_GAP and s["end"] - last["start"] <= TURN_MAX):
             parts[-1].append(s["text"])
             last["end"] = max(last["end"], s["end"])
         else:
             out.append({"speaker": s["speaker"], "start": s["start"], "end": s["end"]})
+            if voice:
+                out[-1]["voice"] = voice
             parts.append([s["text"]])
     for t, p in zip(out, parts):
         t["text"] = " ".join(p)
@@ -511,14 +574,34 @@ def merge_turns(segments: list[dict]) -> list[dict]:
 
 
 def turns(folder: Path) -> list[dict]:
-    """Merged conversation turns with display names: [{speaker, name, start, end, text}].
+    """Merged conversation turns with display names: [{speaker, name, start, end, text}], plus
+    'voice' (a number) when the people on the 'them' track were told apart.
     Text is cleaned (see clean_text), so it is safe to print."""
-    nm = names(folder)
+    nm, voices = names(folder), voice_names(folder)
     out = []
     for t in merge_turns(load_segments(folder)):
-        out.append({"speaker": t["speaker"], "name": nm[t["speaker"]], "start": t["start"],
-                    "end": t["end"], "text": clean_text(t["text"])})
+        n = t.get("voice")
+        out.append({"speaker": t["speaker"], "name": voices.get(n, f"Speaker {n}") if n else nm[t["speaker"]],
+                    "start": t["start"], "end": t["end"], "text": clean_text(t["text"])})
+        if n:
+            out[-1]["voice"] = n
     return out
+
+
+def markdown(folder: Path, data: dict) -> str:
+    """The text of transcript.md, from what is in transcript.json."""
+    voices = voice_names(folder)
+    segments = [s for s in data.get("segments", []) if valid_segment(s)]
+    about = (f"_Whisper {clean_text(data.get('model'), 64)} on {clean_text(data.get('device'), 64)}. "
+             "Me = mic.flac, Them = them.flac.")
+    if any(voice_number(s.get("voice")) for s in segments):
+        about += " The people on them.flac were told apart by a speaker model, which makes mistakes."
+    out = [f"# Transcript: {clean_text(f'{folder.parent.name}/{folder.name}')}", "", about + "_", ""]
+    for t in merge_turns(segments):
+        n = t.get("voice")
+        who = voices.get(n, f"Speaker {n}") if n else t["speaker"]
+        out.append(f"[{hms(t['start'])}] {who}: {clean_text(t['text'])}")
+    return "\n".join(out) + "\n"
 
 
 # ------------------------------------------------------------------ state
@@ -557,8 +640,42 @@ def duration(folder: Path) -> float | None:
     return None
 
 
+def _mac_process(pid: int) -> tuple[int, str] | None:
+    """macOS: (user id, start time) of a running process; None if it is gone or a zombie."""
+    info = ctypes.create_string_buffer(136)  # struct proc_bsdinfo of <sys/proc_info.h>
+    libc = ctypes.CDLL(None)
+    if pid <= 0 or libc.proc_pidinfo(pid, 3, ctypes.c_uint64(0), info, len(info)) != len(info):  # PROC_PIDTBSDINFO
+        return None
+    status, uid = struct.unpack_from("=I", info, 4)[0], struct.unpack_from("=I", info, 20)[0]
+    seconds, micros = struct.unpack_from("=QQ", info, 120)
+    return None if status == 5 else (uid, f"{seconds}.{micros:06d}")  # 5: SZOMB
+
+
+def _mac_argv(pid: int) -> list[bytes]:
+    """macOS: the arguments of a process of this user (sysctl KERN_PROCARGS2). Raises OSError."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
+    size = ctypes.c_size_t(os.sysconf("SC_ARG_MAX"))
+    buf = ctypes.create_string_buffer(size.value)
+    if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, ctypes.c_size_t(0)) != 0 or size.value < 4:
+        raise OSError(ctypes.get_errno(), "cannot read the process arguments")
+    # int argc, the program's path, NUL padding, then argc arguments (then the environment).
+    data = buf.raw[4:size.value]
+    argc = struct.unpack_from("=i", buf.raw)[0]
+    return data[data.index(b"\0"):].lstrip(b"\0").split(b"\0")[:argc] if b"\0" in data else []
+
+
+def _mac_pids() -> list[int]:
+    libc = ctypes.CDLL(None)
+    buf = (ctypes.c_int * (libc.proc_listallpids(None, 0) + 100))()
+    return [p for p in buf[:max(0, libc.proc_listallpids(buf, ctypes.sizeof(buf)))] if p > 0]
+
+
 def proc_start_time(pid: int) -> str | None:
     """The kernel's start time of a process (field 22 of /proc/PID/stat), to detect pid reuse."""
+    if MACOS:
+        process = _mac_process(pid)
+        return process[1] if process else None
     try:
         data = Path(f"/proc/{pid}/stat").read_text()
         return data[data.rindex(")") + 2:].split()[19]
@@ -566,13 +683,32 @@ def proc_start_time(pid: int) -> str | None:
         return None
 
 
+def proc_uid(pid: int) -> int:
+    """The user a process belongs to. Raises OSError if it is gone."""
+    if MACOS:
+        process = _mac_process(pid)
+        if not process:
+            raise ProcessLookupError(pid)
+        return process[0]
+    return os.stat(f"/proc/{pid}").st_uid
+
+
+def proc_argv(pid: int) -> list[bytes]:
+    """The command line of a process of this user. Raises OSError if it can't be read."""
+    return _mac_argv(pid) if MACOS else Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+
+
+def _pids() -> list[int]:
+    return _mac_pids() if MACOS else [int(d.name) for d in Path("/proc").iterdir() if d.name.isdigit()]
+
+
 def is_recorder(pid: int, start: str | None = None) -> bool:
     """True if pid is a running record-call script of this user (bash .../record-call ...),
     and, when given, started at `start` (so a reused pid is never mistaken for it)."""
     try:
-        if os.stat(f"/proc/{pid}").st_uid != os.getuid():
+        if proc_uid(pid) != os.getuid():
             return False
-        argv = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+        argv = proc_argv(pid)
     except OSError:
         return False
     if len(argv) < 2 or os.path.basename(argv[0]) != b"bash" or not argv[1].endswith(b"/record-call"):
@@ -583,9 +719,9 @@ def is_recorder(pid: int, start: str | None = None) -> bool:
 def is_recording_ffmpeg(pid: int, start: str) -> bool:
     """True if pid is still the ffmpeg a recorder started (named "record-call (mic)")."""
     try:
-        if os.stat(f"/proc/{pid}").st_uid != os.getuid() or proc_start_time(pid) != start:
+        if proc_uid(pid) != os.getuid() or proc_start_time(pid) != start:
             return False
-        return b"record-call (mic)" in Path(f"/proc/{pid}/cmdline").read_bytes()
+        return any(b"record-call (mic)" in a for a in proc_argv(pid))
     except OSError:
         return False
 
@@ -622,13 +758,11 @@ def active_recording() -> Path | None:
 def transcribing() -> list[Path]:
     """Recording folders a transcribe.py process of this user is working on right now."""
     out = []
-    for d in Path("/proc").iterdir():
-        if not d.name.isdigit():
-            continue
+    for pid in _pids():
         try:
-            if d.stat().st_uid != os.getuid():
+            if proc_uid(pid) != os.getuid():
                 continue
-            argv = (d / "cmdline").read_bytes().split(b"\0")
+            argv = proc_argv(pid)
         except OSError:
             continue
         if os.fsencode(TOOL_DIR / "transcribe.py") in argv:
@@ -645,6 +779,10 @@ if __name__ == "__main__":
     #   callstore.py get CALL_RECORDER_<NAME>   one effective setting
     #   callstore.py new-recording LABEL        create a new recording folder, print its path
     #   callstore.py runtime-dir                the private runtime folder
+    # and by record-call on macOS, which has no /proc, flock or mv -T:
+    #   callstore.py proc-start PID | is-recorder PID [START] | is-ffmpeg PID START
+    #   callstore.py lock FD                    lock an inherited descriptor (exit 1 if it is taken)
+    #   callstore.py rename FROM TO             replaces a symlink at TO, never follows it
     try:
         if len(sys.argv) == 3 and sys.argv[1] == "get" and sys.argv[2] in DEFAULTS:
             print(setting(sys.argv[2]))
@@ -654,6 +792,20 @@ if __name__ == "__main__":
             print(calls_dir())
         elif sys.argv[1:] == ["runtime-dir"]:
             print(runtime_dir())
+        elif len(sys.argv) == 3 and sys.argv[1] == "proc-start":
+            print(proc_start_time(int(sys.argv[2])) or sys.exit(1))
+        elif len(sys.argv) == 4 and sys.argv[1] == "is-recorder":
+            sys.exit(not (sys.argv[2].isdigit() and is_recorder(int(sys.argv[2]), sys.argv[3] or None)))
+        elif len(sys.argv) == 4 and sys.argv[1] == "is-ffmpeg":
+            sys.exit(not (sys.argv[2].isdigit() and is_recording_ffmpeg(int(sys.argv[2]), sys.argv[3])))
+        elif len(sys.argv) == 3 and sys.argv[1] == "lock":
+            import fcntl
+            try:
+                fcntl.flock(int(sys.argv[2]), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                sys.exit(1)
+        elif len(sys.argv) == 4 and sys.argv[1] == "rename":
+            os.replace(sys.argv[2], sys.argv[3])
         else:
             sys.exit("usage: callstore.py get CALL_RECORDER_<NAME> | new-recording LABEL | calls-dir | runtime-dir")
     except (SettingError, OSError) as e:

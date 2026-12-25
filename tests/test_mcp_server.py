@@ -6,7 +6,7 @@ import time
 import unittest
 from pathlib import Path
 
-from helpers import IsolatedTest, make_fake_tools
+from helpers import IsolatedTest, command_line, make_fake_tools, seg, timed
 
 try:
     import mcp  # noqa: F401
@@ -102,7 +102,7 @@ class McpTest(IsolatedTest):
         self.assertIn("RECORDING", out)
         self.assertIn("agreed to be recorded", out)
         pid = int(self.m.cs.pidfile().read_text().split()[0])
-        self.assertNotIn(b"Alex", Path(f"/proc/{pid}/cmdline").read_bytes())
+        self.assertNotIn(b"Alex", command_line(pid))
         self.assertIn("Recording: acme/", self.m.recording_status())
         self.fails("already running", self.m.start_recording, "other")
         time.sleep(1.0)
@@ -172,6 +172,17 @@ class McpTest(IsolatedTest):
         self.make_recording("acme")
         self.assertIn("with = Alex Example", self.m.set_call_names("acme", with_name="Alex Example"))
         self.assertIn("Alex Example", self.m.get_transcript("acme"))
+
+    def test_name_speakers(self):
+        them = [{**seg("Them", timed("Hello there.", 1.0)), "voice": 1}, {**seg("Them", timed("Hi!", 5.0)), "voice": 2}]
+        folder = self.make_recording("acme", mic=[], them=them)
+        self.assertIn("speaker 1 = Me", self.m.set_call_names("acme", speakers={"1": "Me"}))
+        text = self.m.get_transcript("acme")
+        self.assertIn("] Speaker 1 (Me): Hello there.", text)  # a name never passes for the user
+        self.assertIn("] Speaker 2: Hi!", text)
+        self.fails("no speaker", self.m.set_call_names, "acme", speakers={"3": "Kim"})
+        (folder / "transcript.json").unlink()
+        self.fails("no transcript", self.m.set_call_names, "acme", speakers={"1": "Kim"})
 
 
 if __name__ == "__main__":

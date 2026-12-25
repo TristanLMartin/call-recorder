@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Set up (or repair) call-recorder: a Python venv in .venv/ with faster-whisper and the MCP
 # library (plus the CUDA 12 runtime wheels on machines with an NVIDIA GPU), and a `call`
-# command link. Safe to run again.
+# command link. On macOS it also builds the audio capture helper. Safe to run again.
 #
 #   ./install.sh              install, and link `call` into $CALL_RECORDER_BIN_DIR (default ~/.local/bin)
 #   ./install.sh --no-link    install only; run ./call from this folder
@@ -18,8 +18,27 @@ for a in "$@"; do
     *) echo "install.sh: unknown option $a" >&2; exit 1 ;;
   esac
 done
-for c in ffmpeg ffprobe pactl python3 flock setsid; do command -v "$c" >/dev/null || { echo "missing: $c" >&2; exit 1; }; done
+MAC=0; [[ $OSTYPE == darwin* ]] && MAC=1
+NEEDED="ffmpeg ffprobe pactl python3 flock setsid"
+if ((MAC)); then
+  NEEDED="ffmpeg ffprobe python3"
+  [[ $(sw_vers -productVersion | cut -d. -f1) -ge 15 ]] || { echo "macOS 15 or newer is needed" >&2; exit 1; }
+  for c in $NEEDED; do command -v "$c" >/dev/null || { echo "missing: $c (with Homebrew: brew install ffmpeg python)" >&2; exit 1; }; done
+fi
+for c in $NEEDED; do command -v "$c" >/dev/null || { echo "missing: $c" >&2; exit 1; }; done
 python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' || { echo "python3 3.11 or newer is needed" >&2; exit 1; }
+if ((MAC)); then
+  # The compiler comes with Xcode or its Command Line Tools. If the selected one can't run (an
+  # Xcode whose license was never accepted), use the Command Line Tools.
+  CLT=/Library/Developer/CommandLineTools
+  if ! swiftc --version >/dev/null 2>&1 && [[ -x $CLT/usr/bin/swiftc ]]; then export DEVELOPER_DIR=$CLT; fi
+  swiftc --version >/dev/null 2>&1 || { echo "no working Swift compiler; install one with: xcode-select --install" >&2; exit 1; }
+  echo "Building the audio capture helper..."
+  mkdir -p .build
+  swiftc -O -swift-version 5 -target "$(uname -m)-apple-macos15.0" macos/main.swift macos/Track.swift \
+    -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker macos/Info.plist -o .build/call-capture.new
+  mv -f .build/call-capture.new .build/call-capture
+fi
 # (Re)create the venv if it is missing or broken (e.g. made without pip).
 if ! .venv/bin/python -m pip --version >/dev/null 2>&1; then
   python3 -m venv --clear .venv || { echo "python3 -m venv failed (on Debian/Ubuntu: sudo apt install python3-venv)" >&2; exit 1; }

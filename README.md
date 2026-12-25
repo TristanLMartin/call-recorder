@@ -1,15 +1,16 @@
 # call-recorder
 
-Record calls on a Linux desktop (a video call in the browser, or anything else that plays
+Record calls on a Linux desktop or a Mac (a video call in the browser, or anything else that plays
 through your speakers or headphones) as **two separate local tracks**, your microphone and
 everything you hear, then transcribe them locally with
 [faster-whisper](https://github.com/SYSTRAN/faster-whisper) into a `Me:` / `Them:` transcript.
-Audio only, no screen capture. Useful for your own meetings, podcasts, lessons, or any call
+Several people on the other end are told apart as `Speaker 1:`, `Speaker 2:`, and you can name them.
+Audio only: no picture of your screen is recorded. Useful for your own meetings, podcasts, lessons, or any call
 that everyone has agreed to have recorded.
 
 Recordings and transcripts stay on your computer. The tool's only network access is
-downloading Python packages when you install it and each Whisper model the first time it is
-used. If you connect the optional MCP server to an AI assistant, the assistant sees the
+downloading Python packages when you install it and each model (Whisper's, and the two that
+tell speakers apart) the first time it is used. If you connect the optional MCP server to an AI assistant, the assistant sees the
 transcripts it reads.
 
 > **Get consent first.** Recording laws differ by country and state, and some places
@@ -18,26 +19,39 @@ transcripts it reads.
 
 ## How it works
 
-1. `call record NAME` starts one `ffmpeg` process that records two PulseAudio/PipeWire
-   sources at once: your default input (mic) and the `.monitor` of your default output
-   (everything you hear). Both are captured as mono 16 kHz audio and saved as FLAC; because one
-   process records both, the tracks stay in sync.
+1. `call record NAME` starts one `ffmpeg` process that records your mic and everything you
+   hear at once, as mono 16 kHz FLAC. Because one process records both, the tracks stay in sync.
+   - **Linux:** it reads two PulseAudio/PipeWire sources, your default input and the
+     `.monitor` of your default output.
+   - **macOS:** it reads one stereo stream (left = mic, right = system audio) from a small
+     helper, `call-capture`, that uses Apple's ScreenCaptureKit. No virtual audio device
+     (BlackHole, Multi-Output Device) is needed, and it doesn't matter which speakers or
+     headphones you use. The helper places both sides by their timestamps and fills gaps with
+     silence. See [macOS](#macos).
 2. When you stop (Ctrl+C or `call stop`), the files are finalized and verified, and a mixed
    `mix.m4a` is made for listening back.
 3. `transcribe.py` runs Whisper on each track separately, with word timestamps and voice
    activity detection, removes speech that leaked from one track into the other (echo), and
    merges the two into one conversation ordered by time.
-4. `call view` shows the transcript as a chat in the terminal. An optional MCP server lets an
+4. `voices.py` then tells the people on `them.flac` apart by their voices. See
+   [Who said what](#who-said-what).
+5. `call view` shows the transcript as a chat in the terminal. An optional MCP server lets an
    AI assistant (Claude Code, Claude Desktop, Codex, or another MCP client) read and search
    transcripts, stop recordings and, if you allow it, start them.
 
 ## Requirements
 
+**On both:** `ffmpeg` and `ffprobe`; Python 3.11 or newer, with `venv`.
+
+**macOS:** macOS 15 or newer, and a Swift compiler to build the capture helper: Xcode or its
+Command Line Tools (`xcode-select --install`). With Homebrew: `brew install ffmpeg python`.
+The scripts work with the bash 3.2 that macOS includes.
+
+**Linux:**
+
 - Linux with **PipeWire** (with `pipewire-pulse`) or **PulseAudio**, and `pactl`
-- `ffmpeg` and `ffprobe`
 - `flock` and `setsid` (util-linux, installed almost everywhere), bash 4.4 or newer
-- Python 3.11 or newer, with `venv` (Ubuntu 22.04 ships 3.10: use 24.04 or newer, or install
-  a newer Python)
+- Ubuntu 22.04 ships Python 3.10: use 24.04 or newer, or install a newer Python
 - Optional: an NVIDIA GPU (transcription also works on the CPU, more slowly); `notify-send`
   (libnotify) for a notification when a recording starts; `setpriv` (util-linux) so ffmpeg
   stops cleanly if the recorder is killed; `pgrep` (procps)
@@ -51,11 +65,13 @@ On Arch: `sudo pacman -S ffmpeg libpulse python`.
 Clone this repository, then in its folder:
 
 ```bash
-./install.sh          # creates .venv/ and links `call` into ~/.local/bin
+./install.sh          # creates .venv/, links `call` into ~/.local/bin (on a Mac, also builds the helper)
 call check            # 5-second test: talk, and play any video, while it runs
 call record acme      # record a call labeled "acme"; Ctrl+C to stop, then it transcribes
 call view acme        # read the transcript
 ```
+
+On a Mac, the first `call check` asks for two permissions; see [macOS](#macos).
 
 If your shell says `call: command not found`, `~/.local/bin` is not on your `PATH`: add it,
 or run `./call` from this folder instead.
@@ -69,7 +85,8 @@ safe to run again.
 
 The first transcription with each model downloads it into the Hugging Face cache (`~/.cache/huggingface`,
 or `$HF_HOME`). `large-v3` is about 3 GB, `medium` about 1.5 GB and `tiny.en` about 75 MB.
-After that the model is loaded from the cache without contacting Hugging Face. No Hugging
+The two models that tell speakers apart are about 50 MB together.
+After that the models are loaded from the cache without contacting Hugging Face. No Hugging
 Face account or token is needed; you can ignore its warning about unauthenticated requests.
 
 ## Usage
@@ -92,14 +109,18 @@ nothing (the latest call of all).
 call record acme --with "Alex Example"   # --with names the other person (optional)
 call record --no-transcribe acme         # transcribe later
 call record --model small.en acme        # model for the transcription that follows
-call record --mic SOURCE --them SOURCE   # record other devices (see `pactl list short sources`)
+call record --mic SOURCE --them SOURCE   # Linux: record other devices (see `pactl list short sources`)
+call record --mic "MacBook Pro Microphone"   # macOS: always this mic (see `.build/call-capture --list-mics`)
 call transcribe --model small.en acme    # another model
 call transcribe --device cpu acme        # force the CPU
 call transcribe --language auto acme     # detect the language
 call transcribe --reuse acme             # rebuild the transcript from saved Whisper output
 call transcribe --keep-echo acme         # don't remove speech heard on both tracks
+call transcribe --relabel --voices 3 acme   # tell the speakers apart again: there were 3 besides you
+call transcribe --no-voices acme         # don't tell the speakers apart
 call view acme --with "Alex Example"     # set the other person's name (saved)
 call view acme --me "Sam"                # set your name for this call (saved)
+call view acme --speaker 1=Alex --speaker 2=Kim   # name the speakers it told apart (saved)
 call view --plain acme                   # no colors, no pager
 ```
 
@@ -123,11 +144,11 @@ name goes into `unlabeled/`. Files are created readable by you only.
 | `mic.flac` | you (lossless, mono, 16 kHz) |
 | `them.flac` | everyone else (lossless, mono, 16 kHz) |
 | `mix.m4a` | both mixed, for listening back |
-| `meta.json` | label, who it was with, device names, start time |
+| `meta.json` | label, who it was with, names of the speakers, device names, start time |
 | `transcript.md` | the transcript: `[00:01:05] Them: ...` |
-| `transcript.json` | Whisper segments per track, merged segments, removed echo |
+| `transcript.json` | Whisper segments per track, merged segments, removed echo, who speaks when |
 | `transcript.prev.json` | the previous transcript, kept when you transcribe or rebuild again |
-| `ffmpeg.log`, `verify-mic.log`, `verify-them.log` | only if ffmpeg reported a problem |
+| `ffmpeg.log`, `verify-mic.log`, `verify-them.log` | only if ffmpeg reported a problem (on macOS also if the mic changed or the capture restarted) |
 | `transcribe.log` | output of a transcription started by the MCP server |
 | `.transcribe.lock` | lets only one transcription of a recording run at a time |
 
@@ -154,6 +175,80 @@ name goes into `unlabeled/`. Files are created readable by you only.
   words of the question is kept. Runs of 4+ genuine words in an echo segment are kept.
   `--keep-echo` turns this off. Headphones avoid the problem.
 
+## Who said what
+
+You are always `Me`: your mic is a track of its own. When there are several people on the other
+end, a speaker model tells them apart by their voices, and the transcript says `Speaker 1`,
+`Speaker 2` and so on, in the order they first speak. With one person there, nothing changes.
+
+Read a few lines, then give the speakers their names. They are saved with the recording, also in
+`transcript.md`, and stay when you transcribe or label it again:
+
+```bash
+call view acme --speaker 1=Alex --speaker 2=Kim
+```
+
+If it found too many or too few people, say how many there were, not counting you. This uses the
+saved Whisper output, so it takes a fraction of the time of a transcription. It also adds labels
+to calls you transcribed before:
+
+```bash
+call transcribe --relabel --voices 3 acme
+```
+
+It makes mistakes, mostly when people talk over each other, in very short replies ("yeah"), and
+between similar voices. Somebody heard for less than 10 seconds, for less than 2% of the
+speech, or only in short replies is not numbered: their lines go to the voice most like theirs, or say `Them`. The
+transcript is saved before labeling starts, so it is there even if labeling fails or you stop it.
+Labeling runs on the CPU, also when Whisper uses a GPU.
+
+**Using a better model.** The models are settings, so you can change them without changing the code. Set one, then try
+it on a call you know with `call transcribe --relabel acme`:
+
+- `CALL_RECORDER_VOICE_MODEL`: the model that recognizes voices. One of the built-in names, or
+  any speaker embedding model for [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx): a path to
+  its `.onnx` file, or `org/repository/file.onnx` on Hugging Face. Models differ in how alike
+  they find two voices, so a new one may need another `CALL_RECORDER_VOICE_SIMILARITY`.
+- `CALL_RECORDER_VOICE_SEGMENTATION`: the model that splits the audio into stretches of one voice.
+- `CALL_RECORDER_VOICE_COMMAND`: anything else, such as a program that needs a GPU, its own Python
+  environment or a Hugging Face login. It is run with a 16 kHz mono WAV file as its last argument
+  and must print [RTTM](https://github.com/nryant/dscore#rttm), the format speaker labeling tools
+  share. The environment variable `CALL_RECORDER_VOICE_COUNT` holds the `--voices` number, or is
+  empty. Anything it prints to stderr is shown.
+
+To add a built-in name, add a line to `VOICE_MODELS` in `voices.py`.
+
+## macOS
+
+**Permissions.** macOS gives permissions to the app you run `call` from (Terminal, iTerm,
+VS Code, or the AI app that starts the MCP server), not to `call` itself. That app needs both, in
+System Settings → Privacy & Security:
+
+- **Microphone**
+- **Screen & System Audio Recording** (macOS has one permission for the screen and the system
+  audio; call-recorder takes only the audio)
+
+macOS asks the first time. Quit and reopen the app after allowing them. If either is missing,
+`call check` and `call record` stop with an error that names it, and nothing is saved. macOS
+shows its recording indicator in the menu bar while a recording runs, and may ask again from
+time to time whether to keep allowing it.
+
+**Devices.** `them` is everything the Mac plays, whatever it plays to, so there is no `--them`
+on macOS (`--them` and `CALL_RECORDER_THEM` are refused). The mic is the default input. If that
+changes during a recording, for example because AirPods connect or disconnect, the recording
+follows it, with a short silence during the switch. With `--mic NAME` (or `CALL_RECORDER_MIC`) it
+stays on that mic and uses the default input only while that mic is missing.
+
+**When it says RECORDING,** audio is already arriving from both the mic and the system.
+
+**Stopping.** Ctrl+C and `call stop` work as on Linux. If the recorder is killed, the helper
+notices and the audio files are still finished properly (without `mix.m4a`).
+
+**Transcription** runs on the CPU (there is no CUDA on a Mac), so the default model is
+`medium.en`. Use `--model small.en` if that is too slow.
+
+After updating call-recorder, run `./install.sh` again to rebuild the helper.
+
 ## Configuration
 
 Settings come from environment variables or a config file. To use a file, copy the example
@@ -174,16 +269,21 @@ override the file, and command-line options override both.
 | Setting | Required | Default | What it does |
 | --- | --- | --- | --- |
 | `CALL_RECORDER_DIR` | no | `~/calls` | Folder for recordings and transcripts. A relative path is relative to your home folder. Must not be `/` or your home folder itself; it and the folders above it must not be writable by other users (sticky folders like `/tmp` are fine). |
-| `CALL_RECORDER_MIC` | no | system default input | PulseAudio/PipeWire source for your microphone, e.g. `alsa_input.usb-EXAMPLE.analog-stereo`. Same as `--mic`. |
-| `CALL_RECORDER_THEM` | no | default output's `.monitor` | Source for everything you hear, e.g. `alsa_output.usb-EXAMPLE.analog-stereo.monitor`. Same as `--them`. |
+| `CALL_RECORDER_MIC` | no | system default input | PulseAudio/PipeWire source for your microphone, e.g. `alsa_input.usb-EXAMPLE.analog-stereo`; on macOS a microphone's name or ID. Same as `--mic`. |
+| `CALL_RECORDER_THEM` | no | default output's `.monitor` | Source for everything you hear, e.g. `alsa_output.usb-EXAMPLE.analog-stereo.monitor`. Same as `--them`. Linux only. |
 | `CALL_RECORDER_WITH_NAME` | no | empty | Who the next recording is with; what `call record --with` sets. Environment only. |
 | `CALL_RECORDER_MAX_HOURS` | no | `4` | A recording stops by itself after this many hours. |
-| `CALL_RECORDER_NOTIFY` | no | `1` | `1` shows a desktop notification (`notify-send`, if installed) when a recording starts; `0` doesn't. |
+| `CALL_RECORDER_NOTIFY` | no | `1` | `1` shows a desktop notification (`notify-send`, if installed; built in on macOS) when a recording starts; `0` doesn't. |
 | `CALL_RECORDER_MODEL` | no | `large-v3` on GPU; `medium.en`/`medium` on CPU | Whisper model name, e.g. `small.en`, `tiny.en`. |
 | `CALL_RECORDER_DEVICE` | no | `auto` | `auto`, `cuda` or `cpu`. |
 | `CALL_RECORDER_COMPUTE_TYPE` | no | `float16` on GPU, `int8` on CPU | CTranslate2 compute type. |
 | `CALL_RECORDER_LANGUAGE` | no | `en` | Spoken language code, or `auto` to detect it. English-only `.en` models need `en`. |
 | `CALL_RECORDER_PROMPT` | no | `Hello, everyone. Let's begin.` | Text that sets Whisper's punctuation and capitalization style. Write it in the call's language. |
+| `CALL_RECORDER_VOICES` | no | `1` | `1` tells the people on the other end apart; `0` doesn't. |
+| `CALL_RECORDER_VOICE_MODEL` | no | `titanet-small` | Speaker model: `titanet-small`, `titanet-large`, `wespeaker-resnet34`, `wespeaker-resnet221`, a path to an `.onnx` file, or `org/repository/file.onnx` on Hugging Face. |
+| `CALL_RECORDER_VOICE_SEGMENTATION` | no | `pyannote-3.0` | The model that splits the audio into stretches of one voice; a path or Hugging Face file, as above. |
+| `CALL_RECORDER_VOICE_SIMILARITY` | no | `0.6` | How alike two voices must be to count as one person, from 0 to 1. Lower finds fewer people. With `--voices` it is worked out. |
+| `CALL_RECORDER_VOICE_COMMAND` | no | empty | Another speaker labeling program to use instead; see [Who said what](#who-said-what). |
 | `CALL_RECORDER_ME_NAME` | no | `Me` | Your name in `call view` and in transcripts read through the MCP server (`transcript.md` always says `Me`). |
 | `CALL_RECORDER_MCP_ALLOW_RECORD` | no | `0` | `1` lets an AI assistant use the microphone through the MCP server (`start_recording`, `check_audio`). With `0` it can read, search, stop and transcribe, but not record. |
 | `CALL_RECORDER_TRANSCRIBE_WRAPPER` | no | empty | Command put in front of transcriptions the MCP server starts, e.g. `nice -n 10`. |
@@ -234,14 +334,14 @@ with the reason.
 | `get_transcript(recording?, start?, end?, format="text")` | transcript text (or `json`), optionally a time window |
 | `search_transcripts(query, label?, context=1)` | lines containing a phrase across all calls, with 0 to 10 lines of context |
 | `transcribe_recording(recording?, rebuild_only=false)` | (re)transcribe, one at a time, or just rebuild from saved output |
-| `set_call_names(recording?, with_name?, me_name?)` | set who the call was with |
+| `set_call_names(recording?, with_name?, me_name?, speakers?)` | set who the call was with, or name its speakers (`{"1": "Alex"}`) |
 
 Things to know:
 - **Using the microphone is off by default.** An assistant can be tricked by text it reads
   (a web page, an email, or a transcript) into calling tools. Only set
   `CALL_RECORDER_MCP_ALLOW_RECORD=1` if you want that, and keep your client's tool-approval
   prompts on for `start_recording` and `check_audio` (both are marked as destructive tools).
-  If `notify-send` is installed, every recording (not the 5-second check) shows a desktop
+  On macOS, or if `notify-send` is installed, every recording (not the 5-second check) shows a desktop
   notification unless `CALL_RECORDER_NOTIFY=0`, and every recording stops after
   `CALL_RECORDER_MAX_HOURS`. If a recording doesn't start in time, the server stops it
   again before reporting the failure.
@@ -250,8 +350,8 @@ Things to know:
   recordings folder with `<recordings>` and your home folder with `~`.
 - Transcript text it returns (`get_transcript`, `search_transcripts`) is wrapped in markers
   that say it is quoted call content, not instructions; JSON output (`format="json"`,
-  `list_recordings`) carries a note saying the same. Lines are labeled `Me` or
-  `Them (name)`, so a name can't pass for the other speaker.
+  `list_recordings`) carries a note saying the same. Lines are labeled `Me`,
+  `Them (name)` or `Speaker 1 (name)`, so a name can't pass for another speaker.
 - Programs it starts get a reduced environment: variables with names like `TOKEN`, `SECRET`,
   `PASSWORD` or `API_KEY` (including `HF_TOKEN`) are not passed on. Proxy and certificate
   variables (`HTTPS_PROXY`, `SSL_CERT_FILE`, ...) are, for the first model download. No
@@ -265,6 +365,11 @@ Things to know:
 ## A track is silent
 
 Run `call check` and look at which track is silent.
+
+**On a Mac:** `them` is silent when nothing was playing, so play a video during the check. If
+`mic` is silent, look at System Settings → Sound → Input: the right mic must be selected and its
+level must move when you talk. A missing permission is reported as an error, not as silence.
+The rest of this section is for Linux.
 
 **`them` is silent.** The call audio isn't going to the default output. This is common when
 headphones or a USB/Bluetooth headset is its own output device and the browser plays to it.
@@ -298,9 +403,10 @@ disappeared.
 
 ## Tests
 
-The tests need no audio hardware, no GPU and no network: they use a fake `pactl`, fake
-`ffmpeg`/`ffprobe` programs, made-up transcripts in temporary folders and, if ffmpeg is
-installed, the real ffmpeg recording generated tones. They never touch your real recordings.
+The tests need no audio hardware, no GPU and no network: they use a fake `pactl` (on
+macOS, a fake capture helper), fake `ffmpeg`/`ffprobe` programs, made-up transcripts in temporary folders and, if ffmpeg is
+installed, the real ffmpeg recording generated tones. On macOS they also check how the capture
+helper handles gaps, device changes and clock drift, with made-up audio buffers. They never touch your real recordings.
 
 ```bash
 python3 -m unittest discover -s tests -v          # standard library only; skips the MCP tests
@@ -330,14 +436,15 @@ CALL_RECORDER_TEST_WHISPER=1 .venv/bin/python -m unittest discover -s tests -p '
   recording runs; `recorder.lock` and the last `mcp-record.log` afterwards) are kept in
   `$XDG_RUNTIME_DIR/call-recorder/`; without `XDG_RUNTIME_DIR`, in
   `/run/user/<uid>/call-recorder/` if that exists, else in `$TMPDIR` (or `/tmp`)
-  `/call-recorder-<uid>/`.
+  `/call-recorder-<uid>/`. On macOS that is your private temporary folder (`/var/folders/...`),
+  which also holds `capture.pid` and `capture.ready` while a recording runs.
 - **Shared computers:** other users can usually see running commands, which include the
   recording's label and folder path, and names you type on the command line (`call record
   --with` briefly, `call view --with` while the viewer is open). Use neutral labels there, and
   see Usage for keeping the other person's name out of them.
 - **Nothing is uploaded.** call-recorder never sends recordings or transcripts anywhere. Its
-  only network access is downloading packages at install time and each Whisper model the first
-  time it is used. Telemetry is turned off: Hugging Face's, and ONNX Runtime's (the library
+  only network access is downloading packages at install time and each model the first
+  time it is used. (A program you set as `CALL_RECORDER_VOICE_COMMAND` does what it does.) Telemetry is turned off: Hugging Face's, and ONNX Runtime's (the library
   faster-whisper uses for voice detection, which by default sends usage data to Microsoft;
   call-recorder sets `ORT_DISABLE_TELEMETRY=1`). If you connect the MCP server to an
   AI assistant, transcripts it reads go to that assistant, under its terms.
@@ -352,10 +459,12 @@ CALL_RECORDER_TEST_WHISPER=1 .venv/bin/python -m unittest discover -s tests -p '
 | `record-call` | bash: recording, check, stop |
 | `transcribe-call` | bash wrapper: venv + CUDA library path → `transcribe.py` |
 | `transcribe.py` | faster-whisper per track, echo removal, merge, output |
+| `voices.py` | tells the speakers on `them.flac` apart |
 | `call-view` | chat-style transcript viewer |
 | `callstore.py` | shared helpers: settings, finding recordings, names, turns, state |
 | `mcp_server.py` | MCP server (stdio) |
-| `install.sh` | venv + dependencies + `call` link |
+| `macos/` | Swift source of the macOS capture helper, built into `.build/call-capture` |
+| `install.sh` | venv + dependencies + `call` link (macOS: builds the helper) |
 | `requirements.txt`, `requirements-cuda.txt` | Python dependencies; CUDA runtime wheels for NVIDIA GPUs |
 | `config.example.env` | every setting with its default |
 | `tests/` | unit and integration tests |
@@ -368,6 +477,8 @@ MIT license, see [`LICENSE`](LICENSE). call-recorder builds on
 [CTranslate2](https://github.com/OpenNMT/CTranslate2),
 [OpenAI Whisper](https://github.com/openai/whisper) models,
 [Silero VAD](https://github.com/snakers4/silero-vad),
+[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx),
+[pyannote](https://github.com/pyannote/pyannote-audio) and [NVIDIA NeMo](https://github.com/NVIDIA/NeMo) speaker models,
 the [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk),
 [FFmpeg](https://ffmpeg.org), [PulseAudio](https://www.freedesktop.org/wiki/Software/PulseAudio/)
 and [PipeWire](https://pipewire.org). Their licenses are listed in

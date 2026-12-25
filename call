@@ -6,6 +6,11 @@ set -uo pipefail
 # (Done with shell builtins only, before any other program runs.)
 IFS=: read -ra _path <<<"$PATH"; PATH=""
 for _d in "${_path[@]}"; do [[ $_d == /* ]] && PATH+="${PATH:+:}$_d"; done
+if [[ $OSTYPE == darwin* ]]; then   # apps start programs without Homebrew's folders on PATH
+  for _d in /usr/local/bin /opt/homebrew/bin; do
+    [[ ! -d $_d || :$PATH: == *":$_d:"* ]] || PATH="$_d:$PATH"
+  done
+fi
 unset _path _d
 
 DIR="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
@@ -23,6 +28,7 @@ ${B}call transcribe${R} [NAME]  transcribe a recording again
 
 NAME is a short name for the call, e.g. ${B}call record acme${R}. Saved in <recordings folder>/NAME/DATE_TIME/
 ${D}Add --with "Alex Example" to record or view to show the other person's name.
+Several people on the call? Name them: call view NAME --speaker 1=Alex --speaker 2=Sam
 More options: call record --help, call transcribe --help. Settings: see README.md${R}
 EOF
 }
@@ -88,7 +94,7 @@ case "$cmd" in
     done
     # --record: always a recording, even for a label such as "stop".
     # The user's --no-transcribe (if any) comes later and wins.
-    exec "$DIR/record-call" --record --transcribe "${args[@]}"
+    exec "$DIR/record-call" --record --transcribe ${args[@]+"${args[@]}"}
     ;;
   stop)
     case "${1:-}" in -h|--help) echo "call stop: stop the running recording"; exit 0 ;; esac
@@ -109,7 +115,7 @@ case "$cmd" in
           echo "call transcribe [options] [NAME]   (NAME: a label, label/date_time, or nothing for the latest)"
           echo "Options are those of transcribe-call below; FOLDER is filled in from NAME."; echo
           exec "$DIR/transcribe-call" --help ;;
-        --model|--device|--compute-type|--language|--prompt)
+        --model|--device|--compute-type|--language|--prompt|--voices)
           [[ $# -ge 2 && -n $2 ]] || { echo "call: $1 needs a value" >&2; exit 1; }
           opts+=("$1" "$2"); shift ;;
         --) shift; ref="${1:-}"; break ;;
@@ -120,7 +126,7 @@ case "$cmd" in
     done
     folder=$(resolve "$ref") || exit 1
     [[ $folder == "$(active)" ]] && { echo "call: that recording is still running; run 'call stop' first" >&2; exit 1; }
-    exec "$DIR/transcribe-call" "${opts[@]}" -- "$folder"
+    exec "$DIR/transcribe-call" ${opts[@]+"${opts[@]}"} -- "$folder"
     ;;
   ""|help|-h|--help)
     status

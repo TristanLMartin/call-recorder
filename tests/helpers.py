@@ -9,6 +9,7 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -17,6 +18,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+MACOS = sys.platform == "darwin"
+THEM_DEVICE = "system audio" if MACOS else "test_out.monitor"
 
 FAKE_TOOLS = {
     # Fake pactl: two sources, one default input and one default output.
@@ -35,12 +38,43 @@ FAKE_TOOLS = {
         else:
             sys.exit(1)
         """,
+    # Fake macOS capture helper: one microphone; streams a tone until it is told to stop.
+    "call-capture": """\
+        #!/usr/bin/env python3
+        import math, os, signal, struct, sys, time
+        a = sys.argv[1:]
+        if a[0] == "--resolve-mic":
+            time.sleep(float(os.environ.get("CALL_RECORDER_TEST_PACTL_DELAY", "0")))
+            if a[1] not in ("", "test_mic"):
+                sys.exit(f"call-capture: microphone {a[1]!r} not found")
+            print("test_mic")
+            sys.exit(0)
+        mode = os.environ.get("CALL_RECORDER_TEST_CAPTURE", "")
+        if mode == "denied":
+            sys.exit("call-capture: macOS has not given permission for: Microphone.")
+        for s in (signal.SIGINT, signal.SIGTERM):
+            signal.signal(s, lambda *_: os._exit(0))
+        recorder = int(a[a.index("--watch-pid") + 1])
+        time.sleep(0.3 if mode != "never-ready" else 60)
+        with open(a[a.index("--ready-file") + 1], "w") as f:
+            f.write("test_mic\\n")
+        tone = [int(8000 * math.sin(2 * math.pi * 440 * i / 16000)) for i in range(1600)]
+        block = b"".join(struct.pack("<hh", x, x) for x in tone)
+        try:
+            while True:
+                os.kill(recorder, 0)
+                os.write(1, block)
+                time.sleep(0.1)
+        except (BrokenPipeError, ProcessLookupError):
+            os._exit(0)
+        """,
     # Fake ffmpeg: writes placeholder output files. A recording runs until SIGINT or until
     # its -t limit, with time sped up 100x (so the 5 s check takes 0.05 s).
     "ffmpeg": """\
         #!/usr/bin/env python3
-        import os, signal, sys, time
+        import os, select, signal, sys, time
         a = sys.argv[1:]
+        piped = "pipe:0" in a  # macOS: the audio comes from the capture helper
         outs = [x[5:] for i, x in enumerate(a) if x.startswith("file:") and (i == 0 or a[i - 1] != "-i")]
         if "volumedetect" in " ".join(a):
             print("[Parsed_volumedetect_0] max_volume: -20.0 dB", file=sys.stderr)
@@ -53,17 +87,28 @@ FAKE_TOOLS = {
         for o in outs:
             with open(o, "wb") as f:
                 f.write(b"placeholder, not audio")
-        if "pulse" in a and os.environ.get("CALL_RECORDER_TEST_FFMPEG_DIES"):
+        if ("pulse" in a or piped) and os.environ.get("CALL_RECORDER_TEST_FFMPEG_DIES"):
             sys.exit(1)
-        if "pulse" in a:
+        if "pulse" in a or piped:
             limit = float(a[a.index("-t") + 1]) / 100 if "-t" in a else float("inf")
             signal.signal(signal.SIGINT, lambda *_: sys.exit(255))
+            if piped and not os.read(0, 1):
+                sys.exit(0)
             end = time.time() + limit
             while time.time() < end:
+                if piped and select.select([0], [], [], 0)[0] and not os.read(0, 1 << 16):
+                    break
                 time.sleep(0.02)
         """,
     # Fake notify-send: notes the call instead of showing a notification.
     "notify-send": """\
+        #!/usr/bin/env python3
+        import os, sys
+        with open(os.environ["FAKE_NOTIFY_LOG"], "a") as f:
+            f.write(" ".join(sys.argv[1:]) + "\\n")
+        """,
+    # Fake osascript (macOS notifications).
+    "osascript": """\
         #!/usr/bin/env python3
         import os, sys
         with open(os.environ["FAKE_NOTIFY_LOG"], "a") as f:
@@ -87,6 +132,23 @@ def make_fake_tools(bindir: Path) -> None:
         p = bindir / name
         p.write_text(textwrap.dedent(body))
         p.chmod(p.stat().st_mode | stat.S_IXUSR)
+    os.environ["CALL_RECORDER_CAPTURE_HELPER"] = str(bindir / "call-capture")
+
+
+def command_line(pid: int) -> bytes:
+    """The arguments of a running process, NUL-separated. Raises OSError if it is gone."""
+    import callstore
+    return b"\0".join(callstore.proc_argv(pid))
+
+
+def process_state(pid: int) -> str:
+    """The state letter of a process, e.g. S, T (stopped) or Z (zombie); empty if it is gone."""
+    if MACOS:
+        return subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()[:1]
+    try:
+        return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except OSError:
+        return ""
 
 
 def seg(speaker: str, words: list[tuple[str, float, float]]) -> dict:
@@ -114,7 +176,7 @@ class IsolatedTest(unittest.TestCase):
     """Sets CALL_RECORDER_* and XDG_* to fresh temporary folders for each test."""
 
     def setUp(self):
-        self.tmp = Path(tempfile.mkdtemp(prefix="call-recorder-test-"))
+        self.tmp = Path(tempfile.mkdtemp(prefix="call-recorder-test-")).resolve()
         self._env = dict(os.environ)
         for k in list(os.environ):
             if k.startswith("CALL_RECORDER_"):
